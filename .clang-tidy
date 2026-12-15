@@ -1,0 +1,13 @@
+---
+# Repository-wide clang-tidy configuration for Modern C23 (Linux / glibc)
+Checks: >-
+  -*,
+  bugprone-*,
+  clang-analyzer-*,
+  performance-*,
+  readability-braces-around-statements,
+  -bugprone-easily-swappable-parameters,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
+WarningsAsErrors: ''
+FormatStyle: none
+...

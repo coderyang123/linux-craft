@@ -1,0 +1,674 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include "mempool.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+static void check_fail(const char* expr, int line)
+{
+    fprintf(stderr, "[FAIL] %s:%d: check failed: %s\n", __FILE__, line, expr);
+    abort();
+}
+
+#define CHECK(expr)                       \
+    do {                                  \
+        if (!(expr)) {                    \
+            check_fail(#expr, __LINE__);  \
+        }                                 \
+    } while (false)
+
+static constexpr size_t STRESS_SLOTS = 4'096;
+static constexpr size_t STRESS_OPS = 40'000;
+static constexpr size_t BENCH_BATCH = 2'048;
+static constexpr size_t BENCH_ROUNDS = 200;
+static constexpr size_t BENCH_WARMUP_ROUNDS = 20;
+static constexpr uint64_t NS_PER_SEC = 1'000'000'000ULL;
+
+typedef struct err_capture
+{
+    size_t count;
+    craft_mempool_err_t last_err;
+    const void* last_ptr;
+} err_capture_t;
+
+static err_capture_t g_err_capture = {};
+
+static void test_err_handler(
+    craft_mempool_err_t err,
+    const void* ptr,
+    [[maybe_unused]] const char* detail)
+{
+    g_err_capture.count++;
+    g_err_capture.last_err = err;
+    g_err_capture.last_ptr = ptr;
+}
+
+static uint64_t xorshift64(uint64_t* state)
+{
+    uint64_t x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    return x;
+}
+
+static uint64_t monotonic_ns()
+{
+    struct timespec ts = {};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * NS_PER_SEC + (uint64_t)ts.tv_nsec;
+}
+
+static size_t read_self_rss_kib()
+{
+    FILE* fp = fopen("/proc/self/statm", "r");
+    if (fp == nullptr)
+    {
+        return 0;
+    }
+    unsigned long total_pages = 0;
+    unsigned long resident_pages = 0;
+    const int parsed = fscanf(fp, "%lu %lu", &total_pages, &resident_pages);
+    fclose(fp);
+    if (parsed != 2)
+    {
+        return 0;
+    }
+    const long ps = sysconf(_SC_PAGESIZE);
+    const size_t page_size = (ps > 0) ? (size_t)ps : 4'096;
+    return ((size_t)resident_pages * page_size) / 1'024;
+}
+
+static void test_null_and_edge_cases()
+{
+    printf("[TEST] null and edge cases...\n");
+
+    craft_mempool_destroy(nullptr);
+    craft_mempool_free(nullptr, nullptr);
+    CHECK(craft_mempool_shrink(nullptr) == 0);
+    CHECK(craft_mempool_alloc(nullptr, 64) == nullptr);
+    CHECK(craft_mempool_calloc(nullptr, 4, 16) == nullptr);
+
+    auto const empty_stats = craft_mempool_stats(nullptr);
+    CHECK(empty_stats.total_slabs == 0);
+    CHECK(empty_stats.active_allocs == 0);
+    CHECK(empty_stats.total_bytes_mapped == 0);
+
+    auto pool = craft_mempool_create(true);
+    CHECK(pool != nullptr);
+
+    // Freeing nullptr is a safe no-op
+    craft_mempool_free(pool, nullptr);
+
+    // Zero-size allocation returns a valid aligned, freeable pointer
+    auto p0 = craft_mempool_alloc(pool, 0);
+    CHECK(p0 != nullptr);
+    CHECK(((uintptr_t)p0 % alignof(max_align_t)) == 0);
+    auto st = craft_mempool_stats(pool);
+    CHECK(st.active_allocs == 1);
+    CHECK(st.bytes_in_use == 0);
+    craft_mempool_free(pool, p0);
+
+    // calloc integer overflow must return nullptr cleanly
+    CHECK(craft_mempool_calloc(pool, SIZE_MAX / 2 + 1, 4) == nullptr);
+    CHECK(craft_mempool_alloc(pool, SIZE_MAX) == nullptr);
+
+    st = craft_mempool_stats(pool);
+    CHECK(st.active_allocs == 0);
+    CHECK(st.bytes_in_use == 0);
+
+    craft_mempool_destroy(pool);
+}
+
+static void test_all_size_classes()
+{
+    printf("[TEST] all size classes (1B .. 4096B)...\n");
+
+    static constexpr size_t test_sizes[] = {
+        1, 7, 15, 16,
+        17, 24, 31, 32,
+        33, 48, 63, 64,
+        65, 96, 127, 128,
+        129, 200, 255, 256,
+        257, 400, 511, 512,
+        513, 800, 1'023, 1'024,
+        1'025, 1'500, 2'047, 2'048,
+        2'049, 3'000, 4'095, 4'096,
+    };
+    static constexpr size_t count = sizeof(test_sizes) / sizeof(test_sizes[0]);
+
+    for (size_t mode = 0; mode < 2; mode++)
+    {
+        const bool guarded = (mode == 1);
+        auto pool = craft_mempool_create(guarded);
+        CHECK(pool != nullptr);
+
+        void* ptrs[count] = {};
+        size_t expected_bytes = 0;
+
+        for (size_t i = 0; i < count; i++)
+        {
+            const size_t sz = test_sizes[i];
+            ptrs[i] = craft_mempool_alloc(pool, sz);
+            CHECK(ptrs[i] != nullptr);
+            CHECK(((uintptr_t)ptrs[i] % alignof(max_align_t)) == 0);
+            memset(ptrs[i], (int)(0x20U + (i & 0x7FU)), sz);
+            expected_bytes += sz;
+        }
+
+        auto const mid = craft_mempool_stats(pool);
+        CHECK(mid.active_allocs == count);
+        CHECK(mid.bytes_in_use == expected_bytes);
+        CHECK(mid.peak_bytes_in_use == expected_bytes);
+        CHECK(mid.large_allocs == 0);
+        CHECK(mid.total_slabs == CRAFT_MEMPOOL_NUM_CLASSES);
+
+        // Verify no allocation overwrote another allocation
+        for (size_t i = 0; i < count; i++)
+        {
+            auto const bytes = (const uint8_t*)ptrs[i];
+            auto const expected_val = (uint8_t)(0x20U + (i & 0x7FU));
+            for (size_t b = 0; b < test_sizes[i]; b++)
+            {
+                CHECK(bytes[b] == expected_val);
+            }
+            craft_mempool_free(pool, ptrs[i]);
+        }
+
+        auto const end = craft_mempool_stats(pool);
+        CHECK(end.active_allocs == 0);
+        CHECK(end.bytes_in_use == 0);
+        CHECK(end.peak_bytes_in_use == expected_bytes);
+
+        craft_mempool_destroy(pool);
+    }
+}
+
+static void test_alignment()
+{
+    printf("[TEST] alignment invariant (alignof(max_align_t) == %zu)...\n", alignof(max_align_t));
+
+    auto pool = craft_mempool_create(true);
+    CHECK(pool != nullptr);
+
+    for (size_t sz = 0; sz <= 8'192; sz += 13)
+    {
+        auto p = craft_mempool_alloc(pool, sz);
+        CHECK(p != nullptr);
+        CHECK(((uintptr_t)p % alignof(max_align_t)) == 0);
+        craft_mempool_free(pool, p);
+    }
+
+    craft_mempool_destroy(pool);
+}
+
+static void test_calloc_zeroing()
+{
+    printf("[TEST] calloc zero initialization (dirty slot reuse)...\n");
+
+    for (size_t mode = 0; mode < 2; mode++)
+    {
+        const bool guarded = (mode == 1);
+        auto pool = craft_mempool_create(guarded);
+        CHECK(pool != nullptr);
+
+        // Allocate and dirty slots across small and large sizes
+        auto dirty_small = (uint8_t*)craft_mempool_alloc(pool, 97);
+        CHECK(dirty_small != nullptr);
+        memset(dirty_small, 0xAB, 97);
+        craft_mempool_free(pool, dirty_small);
+
+        // Reuse the exact same LIFO slot via calloc and verify every byte is zero
+        auto clean_small = (uint8_t*)craft_mempool_calloc(pool, 1, 97);
+        CHECK(clean_small != nullptr);
+        for (size_t i = 0; i < 97; i++)
+        {
+            CHECK(clean_small[i] == 0);
+        }
+        craft_mempool_free(pool, clean_small);
+
+        // Large calloc
+        auto clean_large = (uint8_t*)craft_mempool_calloc(pool, 64, 256);
+        CHECK(clean_large != nullptr);
+        for (size_t i = 0; i < 64 * 256; i++)
+        {
+            CHECK(clean_large[i] == 0);
+        }
+        craft_mempool_free(pool, clean_large);
+
+        craft_mempool_destroy(pool);
+    }
+}
+
+static void test_large_allocations()
+{
+    printf("[TEST] large allocations (> 4096B direct mmap fallback)...\n");
+
+    static constexpr size_t large_sizes[] = {
+        4'097,
+        8'192,
+        65'536,
+        262'144,
+        1'048'576,
+    };
+    static constexpr size_t count = sizeof(large_sizes) / sizeof(large_sizes[0]);
+
+    auto pool = craft_mempool_create(true);
+    CHECK(pool != nullptr);
+
+    void* ptrs[count] = {};
+    size_t expected_bytes = 0;
+
+    for (size_t i = 0; i < count; i++)
+    {
+        ptrs[i] = craft_mempool_alloc(pool, large_sizes[i]);
+        CHECK(ptrs[i] != nullptr);
+        CHECK(((uintptr_t)ptrs[i] % alignof(max_align_t)) == 0);
+        auto buf = (uint8_t*)ptrs[i];
+        buf[0] = (uint8_t)(0x10U + i);
+        buf[large_sizes[i] - 1] = (uint8_t)(0x90U + i);
+        expected_bytes += large_sizes[i];
+    }
+
+    auto st = craft_mempool_stats(pool);
+    CHECK(st.total_slabs == 0);
+    CHECK(st.large_allocs == count);
+    CHECK(st.active_allocs == count);
+    CHECK(st.bytes_in_use == expected_bytes);
+    CHECK(st.total_bytes_mapped >= expected_bytes);
+
+    for (size_t i = 0; i < count; i++)
+    {
+        auto buf = (const uint8_t*)ptrs[i];
+        CHECK(buf[0] == (uint8_t)(0x10U + i));
+        CHECK(buf[large_sizes[i] - 1] == (uint8_t)(0x90U + i));
+        craft_mempool_free(pool, ptrs[i]);
+    }
+
+    st = craft_mempool_stats(pool);
+    CHECK(st.large_allocs == 0);
+    CHECK(st.active_allocs == 0);
+    CHECK(st.bytes_in_use == 0);
+    CHECK(st.total_bytes_mapped == 0);
+
+    craft_mempool_destroy(pool);
+}
+
+static void test_multi_slab_and_shrink()
+{
+    printf("[TEST] multi-slab full/partial/empty transitions & shrink()...\n");
+
+    auto pool = craft_mempool_create(false);
+    CHECK(pool != nullptr);
+
+    // 4096B class fits 15 slots per 64 KiB slab; 50 allocs forces 4 slabs (3 full + 1 partial)
+    static constexpr size_t n = 50;
+    void* ptrs[n] = {};
+    for (size_t i = 0; i < n; i++)
+    {
+        ptrs[i] = craft_mempool_alloc(pool, 4'096);
+        CHECK(ptrs[i] != nullptr);
+    }
+
+    auto st = craft_mempool_stats(pool);
+    CHECK(st.total_slabs >= 4);
+    CHECK(st.active_allocs == n);
+    CHECK(craft_mempool_shrink(pool) == 0);
+
+    // Free all allocations; slabs move to empty list (not unmapped yet)
+    for (size_t i = 0; i < n; i++)
+    {
+        craft_mempool_free(pool, ptrs[i]);
+    }
+
+    auto const before_shrink = craft_mempool_stats(pool);
+    CHECK(before_shrink.active_allocs == 0);
+    CHECK(before_shrink.total_slabs >= 4);
+    CHECK(before_shrink.total_bytes_mapped > 0);
+
+    // Shrink must unmap every empty slab back to the OS
+    const size_t reclaimed = craft_mempool_shrink(pool);
+    auto const after_shrink = craft_mempool_stats(pool);
+    CHECK(reclaimed == before_shrink.total_bytes_mapped);
+    CHECK(after_shrink.total_slabs == 0);
+    CHECK(after_shrink.total_bytes_mapped == 0);
+
+    // Subsequent allocation must still work cleanly after shrinking to zero
+    auto fresh = craft_mempool_alloc(pool, 4'096);
+    CHECK(fresh != nullptr);
+    craft_mempool_free(pool, fresh);
+    CHECK(craft_mempool_shrink(pool) > 0);
+
+    craft_mempool_destroy(pool);
+}
+
+typedef struct stress_entry
+{
+    void* ptr;
+    size_t size;
+    uint8_t tag;
+} stress_entry_t;
+
+static void test_stress_shuffle()
+{
+    printf("[TEST] stress alloc/free shuffle (%zu ops across %zu slots)...\n",
+           STRESS_OPS, STRESS_SLOTS);
+
+    auto pool = craft_mempool_create(true);
+    CHECK(pool != nullptr);
+
+    stress_entry_t entries[STRESS_SLOTS] = {};
+    uint64_t rng = 0xC230'1234'5678'9ABFULL;
+    size_t live = 0;
+
+    for (size_t op = 0; op < STRESS_OPS; op++)
+    {
+        const size_t idx = (size_t)(xorshift64(&rng) % STRESS_SLOTS);
+        if (entries[idx].ptr != nullptr)
+        {
+            auto const buf = (const uint8_t*)entries[idx].ptr;
+            const size_t sz = entries[idx].size;
+            const uint8_t tag = entries[idx].tag;
+            if (sz > 0)
+            {
+                CHECK(buf[0] == tag);
+                CHECK(buf[sz / 2] == tag);
+                CHECK(buf[sz - 1] == tag);
+            }
+            craft_mempool_free(pool, entries[idx].ptr);
+            entries[idx] = (stress_entry_t){};
+            live--;
+        }
+        else
+        {
+            const uint64_t r = xorshift64(&rng);
+            size_t sz = 0;
+            if ((r % 100) < 3)
+            {
+                // 3% large allocations (4097 .. 20480 bytes)
+                sz = 4'097 + (size_t)(r % 16'384);
+            }
+            else
+            {
+                // 97% small slab allocations (1 .. 4096 bytes)
+                sz = 1 + (size_t)(r % CRAFT_MEMPOOL_MAX_SMALL_SIZE);
+            }
+            auto p = craft_mempool_alloc(pool, sz);
+            CHECK(p != nullptr);
+            CHECK(((uintptr_t)p % alignof(max_align_t)) == 0);
+            auto const tag = (uint8_t)((op & 0xFEU) | 1U);
+            auto buf = (uint8_t*)p;
+            buf[0] = tag;
+            buf[sz / 2] = tag;
+            buf[sz - 1] = tag;
+            entries[idx] = (stress_entry_t){.ptr = p, .size = sz, .tag = tag};
+            live++;
+        }
+
+        if ((op % 5'000) == 0)
+        {
+            (void)craft_mempool_shrink(pool);
+        }
+    }
+
+    CHECK(craft_mempool_stats(pool).active_allocs == live);
+
+    for (size_t i = 0; i < STRESS_SLOTS; i++)
+    {
+        if (entries[i].ptr != nullptr)
+        {
+            craft_mempool_free(pool, entries[i].ptr);
+            entries[i] = (stress_entry_t){};
+        }
+    }
+
+    auto const end = craft_mempool_stats(pool);
+    CHECK(end.active_allocs == 0);
+    CHECK(end.bytes_in_use == 0);
+    CHECK(end.large_allocs == 0);
+
+    (void)craft_mempool_shrink(pool);
+    auto const shrunk = craft_mempool_stats(pool);
+    CHECK(shrunk.total_slabs == 0);
+    CHECK(shrunk.total_bytes_mapped == 0);
+
+    craft_mempool_destroy(pool);
+}
+
+static void test_guard_double_free_and_overflow()
+{
+    printf("[TEST] guard mode: double-free & redzone canary overflow detection...\n");
+
+    auto pool = craft_mempool_create(true);
+    CHECK(pool != nullptr);
+    craft_mempool_set_err_handler(pool, test_err_handler);
+
+    // 1. 1-byte off-by-one overflow on non-power-of-two request (20B in 32B class)
+    g_err_capture = (err_capture_t){};
+    auto p1 = (uint8_t*)craft_mempool_alloc(pool, 20);
+    CHECK(p1 != nullptr);
+    p1[20] = 0xFF; // 1 byte past requested size!
+    craft_mempool_free(pool, p1);
+    CHECK(g_err_capture.count == 1);
+    CHECK(g_err_capture.last_err == CRAFT_MEMPOOL_ERR_REDZONE_CORRUPTED);
+    CHECK(g_err_capture.last_ptr == p1);
+
+    // 2. 1-byte overflow on exact class-boundary request (64B in 64B class)
+    g_err_capture = (err_capture_t){};
+    auto p2 = (uint8_t*)craft_mempool_alloc(pool, 64);
+    CHECK(p2 != nullptr);
+    p2[64] = 0xAA; // hits trailing redzone
+    craft_mempool_free(pool, p2);
+    CHECK(g_err_capture.count == 1);
+    CHECK(g_err_capture.last_err == CRAFT_MEMPOOL_ERR_REDZONE_CORRUPTED);
+    CHECK(g_err_capture.last_ptr == p2);
+
+    // 3. Double-free detection on slab slot
+    g_err_capture = (err_capture_t){};
+    auto p3 = craft_mempool_alloc(pool, 128);
+    CHECK(p3 != nullptr);
+    craft_mempool_free(pool, p3);
+    CHECK(g_err_capture.count == 0);
+    craft_mempool_free(pool, p3);
+    CHECK(g_err_capture.count == 1);
+    CHECK(g_err_capture.last_err == CRAFT_MEMPOOL_ERR_DOUBLE_FREE);
+    CHECK(g_err_capture.last_ptr == p3);
+
+    // 4. Overflow detection on large mmap allocation (5000B)
+    g_err_capture = (err_capture_t){};
+    auto p4 = (uint8_t*)craft_mempool_alloc(pool, 5'000);
+    CHECK(p4 != nullptr);
+    p4[5'000] = 0x42;
+    craft_mempool_free(pool, p4);
+    CHECK(g_err_capture.count == 1);
+    CHECK(g_err_capture.last_err == CRAFT_MEMPOOL_ERR_REDZONE_CORRUPTED);
+    CHECK(g_err_capture.last_ptr == p4);
+
+    craft_mempool_destroy(pool);
+}
+
+static void run_benchmark()
+{
+    printf("\n=== Benchmark: craft_mempool vs glibc malloc/free ===\n");
+    printf("Batch=%zu, Warmup=%zu rounds, Measured=%zu rounds (%zu alloc+free pairs)\n",
+           BENCH_BATCH, BENCH_WARMUP_ROUNDS, BENCH_ROUNDS, BENCH_BATCH * BENCH_ROUNDS);
+
+    void* ptrs[BENCH_BATCH] = {};
+    volatile uint64_t sink = 0;
+
+    // --- Workload 1: Fixed-size 64B hot-path ---
+    auto pool = craft_mempool_create(false);
+    CHECK(pool != nullptr);
+
+    const size_t rss_before = read_self_rss_kib();
+
+    // Warm up slab pool (fault in 64 KiB slab pages before timing)
+    for (size_t r = 0; r < BENCH_WARMUP_ROUNDS; r++)
+    {
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            ptrs[i] = craft_mempool_alloc(pool, 64);
+            ((uint8_t*)ptrs[i])[0] = (uint8_t)i;
+        }
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            sink += ((const uint8_t*)ptrs[i])[0];
+            craft_mempool_free(pool, ptrs[i]);
+        }
+    }
+
+    const uint64_t t0 = monotonic_ns();
+    for (size_t r = 0; r < BENCH_ROUNDS; r++)
+    {
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            ptrs[i] = craft_mempool_alloc(pool, 64);
+            ((uint8_t*)ptrs[i])[0] = (uint8_t)(i + r);
+        }
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            sink += ((const uint8_t*)ptrs[i])[0];
+            craft_mempool_free(pool, ptrs[i]);
+        }
+    }
+    const uint64_t pool_fixed_ns = monotonic_ns() - t0;
+
+    // Warm up glibc malloc
+    for (size_t r = 0; r < BENCH_WARMUP_ROUNDS; r++)
+    {
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            ptrs[i] = malloc(64);
+            ((uint8_t*)ptrs[i])[0] = (uint8_t)i;
+        }
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            sink += ((const uint8_t*)ptrs[i])[0];
+            free(ptrs[i]);
+        }
+    }
+
+    const uint64_t t1 = monotonic_ns();
+    for (size_t r = 0; r < BENCH_ROUNDS; r++)
+    {
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            ptrs[i] = malloc(64);
+            ((uint8_t*)ptrs[i])[0] = (uint8_t)(i + r);
+        }
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            sink += ((const uint8_t*)ptrs[i])[0];
+            free(ptrs[i]);
+        }
+    }
+    const uint64_t malloc_fixed_ns = monotonic_ns() - t1;
+
+    // --- Workload 2: Mixed size classes (16B .. 1024B) ---
+    static constexpr size_t mix_sizes[8] = {16, 24, 48, 96, 192, 384, 700, 1'024};
+
+    for (size_t r = 0; r < BENCH_WARMUP_ROUNDS; r++)
+    {
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            ptrs[i] = craft_mempool_alloc(pool, mix_sizes[i & 7U]);
+            ((uint8_t*)ptrs[i])[0] = (uint8_t)i;
+        }
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            sink += ((const uint8_t*)ptrs[i])[0];
+            craft_mempool_free(pool, ptrs[i]);
+        }
+    }
+
+    const uint64_t t2 = monotonic_ns();
+    for (size_t r = 0; r < BENCH_ROUNDS; r++)
+    {
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            ptrs[i] = craft_mempool_alloc(pool, mix_sizes[i & 7U]);
+            ((uint8_t*)ptrs[i])[0] = (uint8_t)(i + r);
+        }
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            sink += ((const uint8_t*)ptrs[i])[0];
+            craft_mempool_free(pool, ptrs[i]);
+        }
+    }
+    const uint64_t pool_mix_ns = monotonic_ns() - t2;
+
+    for (size_t r = 0; r < BENCH_WARMUP_ROUNDS; r++)
+    {
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            ptrs[i] = malloc(mix_sizes[i & 7U]);
+            ((uint8_t*)ptrs[i])[0] = (uint8_t)i;
+        }
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            sink += ((const uint8_t*)ptrs[i])[0];
+            free(ptrs[i]);
+        }
+    }
+
+    const uint64_t t3 = monotonic_ns();
+    for (size_t r = 0; r < BENCH_ROUNDS; r++)
+    {
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            ptrs[i] = malloc(mix_sizes[i & 7U]);
+            ((uint8_t*)ptrs[i])[0] = (uint8_t)(i + r);
+        }
+        for (size_t i = 0; i < BENCH_BATCH; i++)
+        {
+            sink += ((const uint8_t*)ptrs[i])[0];
+            free(ptrs[i]);
+        }
+    }
+    const uint64_t malloc_mix_ns = monotonic_ns() - t3;
+
+    const size_t rss_peak_bench = read_self_rss_kib();
+    const size_t reclaimed = craft_mempool_shrink(pool);
+    const size_t rss_after_shrink = read_self_rss_kib();
+
+    const double total_ops = (double)(BENCH_BATCH * BENCH_ROUNDS);
+    printf("Fixed 64B  | craft_mempool: %6.2f ns/op | glibc malloc: %6.2f ns/op | ratio: %.2fx\n",
+           (double)pool_fixed_ns / total_ops,
+           (double)malloc_fixed_ns / total_ops,
+           (double)malloc_fixed_ns / (double)(pool_fixed_ns > 0 ? pool_fixed_ns : 1));
+    printf("Mixed 16-1K| craft_mempool: %6.2f ns/op | glibc malloc: %6.2f ns/op | ratio: %.2fx\n",
+           (double)pool_mix_ns / total_ops,
+           (double)malloc_mix_ns / total_ops,
+           (double)malloc_mix_ns / (double)(pool_mix_ns > 0 ? pool_mix_ns : 1));
+    printf("RSS (/proc/self/statm): before=%zu KiB, bench=%zu KiB, after shrink(%zu KiB)=%zu KiB (sink=%" PRIu64 ")\n",
+           rss_before, rss_peak_bench, reclaimed / 1'024, rss_after_shrink, (uint64_t)sink);
+
+    craft_mempool_destroy(pool);
+}
+
+int main()
+{
+    test_null_and_edge_cases();
+    test_all_size_classes();
+    test_alignment();
+    test_calloc_zeroing();
+    test_large_allocations();
+    test_multi_slab_and_shrink();
+    test_stress_shuffle();
+    test_guard_double_free_and_overflow();
+    printf("\nAll lab04_mempool unit tests PASSED!\n");
+
+    run_benchmark();
+    return 0;
+}
