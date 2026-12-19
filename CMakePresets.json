@@ -1,0 +1,154 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "starter-debug",
+      "displayName": "Starter Debug (GCC)",
+      "description": "Default student TDD starter build for Stage 02 (lab02 fails until implemented)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/starter-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CRAFT_USE_SOLUTIONS": "OFF"
+      }
+    },
+    {
+      "name": "solutions-debug",
+      "displayName": "Solutions Debug (gcc-14)",
+      "description": "Reference solutions with gcc-14 in Debug mode",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/solutions-debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "gcc-14",
+        "CRAFT_USE_SOLUTIONS": "ON"
+      }
+    },
+    {
+      "name": "solutions-relwithdebinfo",
+      "displayName": "Solutions RelWithDebInfo (gcc-14)",
+      "description": "Optimized build with debug info for perf_arena and benchmarks",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/solutions-relwithdebinfo",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_C_COMPILER": "gcc-14",
+        "CRAFT_USE_SOLUTIONS": "ON",
+        "CRAFT_BENCHMARKS": "ON"
+      }
+    },
+    {
+      "name": "solutions-asan",
+      "displayName": "Solutions ASan+UBSan (gcc-14)",
+      "description": "AddressSanitizer + UndefinedBehaviorSanitizer build",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/solutions-asan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "gcc-14",
+        "CRAFT_USE_SOLUTIONS": "ON",
+        "CRAFT_ENABLE_ASAN": "ON"
+      }
+    },
+    {
+      "name": "solutions-tsan",
+      "displayName": "Solutions TSan (gcc-14)",
+      "description": "ThreadSanitizer build (run with setarch x86_64 -R on Linux 6.6+/WSL2)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/solutions-tsan",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "gcc-14",
+        "CRAFT_USE_SOLUTIONS": "ON",
+        "CRAFT_ENABLE_TSAN": "ON"
+      }
+    },
+    {
+      "name": "solutions-clang19",
+      "displayName": "Solutions Debug (clang-19)",
+      "description": "Cross-compiler verification with Clang 19+",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/solutions-clang19",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_C_COMPILER": "clang-19",
+        "CRAFT_USE_SOLUTIONS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "starter-debug",
+      "configurePreset": "starter-debug"
+    },
+    {
+      "name": "solutions-debug",
+      "configurePreset": "solutions-debug"
+    },
+    {
+      "name": "solutions-relwithdebinfo",
+      "configurePreset": "solutions-relwithdebinfo"
+    },
+    {
+      "name": "solutions-asan",
+      "configurePreset": "solutions-asan"
+    },
+    {
+      "name": "solutions-tsan",
+      "configurePreset": "solutions-tsan"
+    },
+    {
+      "name": "solutions-clang19",
+      "configurePreset": "solutions-clang19"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "starter-debug",
+      "configurePreset": "starter-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "solutions-debug",
+      "configurePreset": "solutions-debug",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "solutions-relwithdebinfo",
+      "configurePreset": "solutions-relwithdebinfo",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "solutions-asan",
+      "configurePreset": "solutions-asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "solutions-tsan",
+      "configurePreset": "solutions-tsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "solutions-clang19",
+      "configurePreset": "solutions-clang19",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

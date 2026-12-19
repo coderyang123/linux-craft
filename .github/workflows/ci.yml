@@ -1,0 +1,76 @@
+name: Linux-Craft CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install C23 toolchain and check tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential gcc-14 clang-19 clang-tidy-19 \
+            cmake ninja-build shellcheck
+
+      - name: Shell syntax and ShellCheck
+        run: |
+          for s in labs/lab01_sys_inspect/*.sh labs/lab08_daemon_perf/scripts/*.sh; do
+            bash -n "$s"
+          done
+          shellcheck -S warning labs/lab01_sys_inspect/*.sh labs/lab08_daemon_perf/scripts/*.sh
+
+      - name: Starter mode build and non-lab02 tests
+        run: |
+          cmake --preset starter-debug -DCMAKE_C_COMPILER=gcc-14 -DCRAFT_WERROR=ON
+          cmake --build --preset starter-debug -j
+          ctest --preset starter-debug -E '^lab02_' --output-on-failure
+
+      - name: Solutions build and CTest (gcc-14, -Werror)
+        run: |
+          cmake --preset solutions-debug -DCRAFT_WERROR=ON
+          cmake --build --preset solutions-debug -j
+          ctest --preset solutions-debug --output-on-failure
+
+      - name: Solutions build and CTest (clang-19, -Werror)
+        run: |
+          cmake --preset solutions-clang19 -DCRAFT_WERROR=ON
+          cmake --build --preset solutions-clang19 -j
+          ctest --preset solutions-clang19 --output-on-failure
+
+      - name: Solutions ASan + UBSan
+        run: |
+          cmake --preset solutions-asan -DCRAFT_WERROR=ON
+          cmake --build --preset solutions-asan -j
+          ctest --preset solutions-asan --output-on-failure
+
+      - name: Solutions TSan (concurrency suites)
+        run: |
+          cmake --preset solutions-tsan -DCRAFT_WERROR=ON
+          cmake --build --preset solutions-tsan -j
+          setarch x86_64 -R ctest --preset solutions-tsan \
+            -R "^(lab02_|lab04_|lab05_|lab06_|lab08_|stage09_)" --output-on-failure
+
+      - name: Standalone CMake builds for all subprojects
+        run: |
+          for d in \
+            labs/lab02_craft_utils \
+            solutions/lab02_craft_utils \
+            labs/lab03_myshell \
+            labs/lab04_mempool \
+            labs/lab05_threadpool \
+            labs/lab06_shm_logger \
+            labs/lab07_reactor_http \
+            labs/lab08_daemon_perf \
+            projects/craft-kv; do
+            tmp="/tmp/sa_$(echo "$d" | tr '/' '_')"
+            cmake -S "$d" -B "$tmp" -G Ninja -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_C_FLAGS="-Werror"
+            cmake --build "$tmp" -j
+          done
