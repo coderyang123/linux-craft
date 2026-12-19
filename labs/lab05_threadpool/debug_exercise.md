@@ -1,8 +1,12 @@
 # 阶段五实战排错演练：数据竞争、AB-BA 死锁与伪共享性能诊断
 
-> **实验目标**：亲手构造并诊断高并发 Linux 程序中最隐蔽的三类致命问题—— **数据竞争（Data Race）**、 **AB-BA
-经典死锁（Deadlock）** 与 **CPU 缓存行伪共享（False Sharing）**，熟练运用 ThreadSanitizer (`-fsanitize=thread`)、GDB 多线程堆栈回溯（
+> **实验目标**：亲手构造并诊断高并发 Linux 程序中最隐蔽的三类致命问题——**数据竞争（Data Race）**、**AB-BA
+> 经典死锁（Deadlock）**与
+> **CPU 缓存行伪共享（False Sharing）**，熟练运用 ThreadSanitizer (`-fsanitize=thread`)、GDB 多线程堆栈回溯（
 > `thread apply all bt`）以及 C23 `alignas(64)` 缓存行隔离技术定位与根除并发缺陷。
+>
+> **编译器提示**：Ubuntu 24.04 默认 `gcc` 为 13.3（仅支持 `-std=c2x` 且缺少 `<stdckdint.h>`），以下单文件命令统一使用
+> `gcc-14 -std=c23`（或 Clang 19+）。
 
 ---
 
@@ -57,14 +61,14 @@ int main() {
 
 1. **普通编译运行（复现更新丢失）**：
    ```bash
-   gcc -std=c23 -Wall -Wextra -pedantic -O2 -pthread /tmp/race_demo.c -o /tmp/race_demo
+   gcc-14 -std=c23 -Wall -Wextra -pedantic -O2 -pthread /tmp/race_demo.c -o /tmp/race_demo
    /tmp/race_demo
    ```
    **典型输出**：`Observed = 1482913, Expected = 4000000`（每次运行结果均漂移且远小于期望值）。
 
 2. **开启 ThreadSanitizer 精准定位竞争点**（Linux 6.6+/WSL2 若遇 ASLR 映射冲突，请在运行前加 `setarch x86_64 -R`）：
    ```bash
-   gcc -std=c23 -Wall -Wextra -pedantic -O1 -g -fsanitize=thread -fno-omit-frame-pointer -pthread /tmp/race_demo.c -o /tmp/race_demo_tsan
+   gcc-14 -std=c23 -Wall -Wextra -pedantic -O1 -g -fsanitize=thread -fno-omit-frame-pointer -pthread /tmp/race_demo.c -o /tmp/race_demo_tsan
    setarch x86_64 -R /tmp/race_demo_tsan
    ```
    **观察 TSan 报告关键信息**：
@@ -98,8 +102,8 @@ int main() {
 
 ### 2.1 场景模拟
 
-当线程 T1 持锁顺序为 `Lock A -> Lock B`，而线程 T2 持锁顺序为 `Lock B -> Lock A` 时，形成 **循环等待（Circular Wait）**
-，满足死锁全部四个 Coffman 条件，进程永久卡死在内核 `futex(FUTEX_WAIT)` 队列中。
+当线程 T1 持锁顺序为 `Lock A -> Lock B`，而线程 T2 持锁顺序为 `Lock B -> Lock A` 时，形成**循环等待（Circular Wait）**，
+满足死锁全部四个 Coffman 条件，进程永久卡死在内核 `futex(FUTEX_WAIT)` 队列中。
 
 创建临时实验文件 `/tmp/deadlock_demo.c`：
 
@@ -153,7 +157,7 @@ int main() {
 
 1. **编译并后台运行卡死程序**：
    ```bash
-   gcc -std=c23 -Wall -Wextra -pedantic -g -O0 -pthread /tmp/deadlock_demo.c -o /tmp/deadlock_demo
+   gcc-14 -std=c23 -Wall -Wextra -pedantic -g -O0 -pthread /tmp/deadlock_demo.c -o /tmp/deadlock_demo
    /tmp/deadlock_demo &
    DEADLOCK_PID=$!
    ```
@@ -184,6 +188,10 @@ int main() {
    第四条件“循环等待”：
    ```c
    static void lock_pair_ordered(pthread_mutex_t *first, pthread_mutex_t *second) {
+       if (first == second) {
+           pthread_mutex_lock(first); /* 防止同锁地址重复加锁引发自死锁 */
+           return;
+       }
        if ((uintptr_t)first < (uintptr_t)second) {
            pthread_mutex_lock(first);
            pthread_mutex_lock(second);
@@ -192,8 +200,16 @@ int main() {
            pthread_mutex_lock(first);
        }
    }
+
+   static void unlock_pair_ordered(pthread_mutex_t *first, pthread_mutex_t *second) {
+       pthread_mutex_unlock(first);
+       if (first != second) {
+           pthread_mutex_unlock(second);
+       }
+   }
    ```
-   修改 `thread_ab` 与 `thread_ba` 均调用 `lock_pair_ordered(&g_lock_a, &g_lock_b)`，重新编译运行，死锁彻底消除。
+   修改 `thread_ab` 与 `thread_ba` 均调用 `lock_pair_ordered(&g_lock_a, &g_lock_b)` / `unlock_pair_ordered(...)`
+   ，重新编译运行，死锁彻底消除。
 
 ---
 
@@ -297,7 +313,7 @@ int main() {
 
 1. **编译并运行基准测试**：
    ```bash
-   gcc -std=c23 -Wall -Wextra -pedantic -O2 -pthread /tmp/false_sharing_bench.c -o /tmp/false_sharing_bench
+   gcc-14 -std=c23 -Wall -Wextra -pedantic -O2 -pthread /tmp/false_sharing_bench.c -o /tmp/false_sharing_bench
    /tmp/false_sharing_bench
    ```
    **典型观测结果（4 核以上主机）**：
@@ -315,10 +331,53 @@ int main() {
 1. 在 `labs/lab05_threadpool/src/deque.c` 的 `ws_deque_pop_bottom()` 中，如果把
    `atomic_thread_fence(memory_order_seq_cst)` 删除或降级为 `memory_order_acq_rel`，在 x86-64 上（存在 Store Buffer 的 TSO
    模型）具体会发生哪一种指令重排，导致什么严重并发错误？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   发生 **Store-Load 重排**：拥有者写入 `bottom` 的操作（`store bottom`）暂留在私有 Store Buffer 中尚未对其他核心可见，后续读取
+   `top`（`load top`）越过它提前读出旧值 `t`。根据 Lê et al. (2013) 的分析，真正的失效模式出现在**队列至少有 2 个元素且存在至少
+   2 个窃取者**的交错场景：它并非简单的“单元素任务丢失”，而是导致拥有者与窃取者对同一槽位缺乏全序互斥，最终造成
+   **同一任务被重复执行（duplicate execution）**。`memory_order_acq_rel` 无法阻止独立的 `store` 后跟 `load` 跨缓冲重排，必须使用
+   `atomic_thread_fence(memory_order_seq_cst)`。
+
+   </details>
+
 2. 为什么在堆上分配 `ws_deque_t` 和 `craft_threadpool_t` 时必须使用 `aligned_alloc(alignof(T), size)` 而不能直接使用
    `malloc()`？调用 `aligned_alloc` 时对 `size` 参数有什么强制约束？
-3. 在 `labs/lab05_threadpool/src/threadpool.c` 中，为何 `craft_future_t` 使用了初始值为 `2` 的原子引用计数 `ref_count`
-   ，而不是由调用方在 `craft_future_get()` 后直接 `free(future)`？如果不使用引用计数，在什么时序下会触发 Use-After-Free？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   x86-64 Linux 上 `malloc()` 仅保证返回 `alignof(max_align_t)`（16 字节）对齐的内存，而 `ws_deque_t` 等结构体包含
+   `alignas(64)` 过对齐成员，使用 `malloc()` 会导致地址未按 64 字节对齐，不仅触发未定义行为（UBSan 告警），还可能让原本设计隔离的
+   `top`/`bottom` 跨入同一条缓存行制造伪共享。调用 `aligned_alloc(alignment, size)` 时，`alignment` 必须是实现支持的有效对齐值（2
+   的幂次），且在 C11/C17（及部分旧版 libc 实现）中强制要求 **`size` 必须是 `alignment` 的整数倍**，工程实践中一律按
+   `alignment` 向上取整。
+
+   </details>
+
+3. 在 `labs/lab05_threadpool/src/threadpool.c` 中，为何 `craft_future_t` 使用了初始值为 `2` 的原子引用计数 `ref_count`，
+   而不是由调用方在 `craft_future_get()` 后直接 `free(future)`？如果不使用引用计数，在什么时序下会触发 Use-After-Free？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   两份引用分别归属**调用方**和**任务节点（Worker）**。若直接 `free(future)`：Worker 在 `craft_future_complete()` 持锁写入结果并调用
+   `pthread_cond_broadcast(&fut->cond)` 后、**尚未执行 `pthread_mutex_unlock(&fut->mutex)` 之前**，调用方可能已被唤醒并从
+   `craft_future_get()` 返回，立刻 `free(fut)`；随后 Worker 对已释放内存调用 `unlock()` 就会触发 **Use-After-Free**。使用
+   `atomic_fetch_sub_explicit(..., 1, memory_order_acq_rel)` 后，最后一个把计数减到 `0`
+   的一方才负责销毁同步原语并释放内存，彻底消除析构竞态（且支持提前放弃 Future）。
+
+   </details>
+
 4. 在 `worker_main()` 的休眠逻辑中，为什么要使用
-   `while (!tp->shutdown && atomic_load_explicit(&tp->queued_tasks, memory_order_seq_cst) <= 0)` 而不是 `if (...)`
-   ？如果提交线程在 `queued_tasks += 1` 之前就去检查 `sleeping_workers > 0`，会产生什么缺陷？
+   `while (!tp->shutdown && atomic_load_explicit(&tp->queued_tasks, memory_order_seq_cst) <= 0)` 而不是 `if (...)`？
+   如果提交线程在 `queued_tasks += 1` 之前就去检查 `sleeping_workers > 0`，会产生什么缺陷？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   使用 `while` 是为了防御**虚假唤醒（Spurious Wakeup）**与**被窃取的唤醒（Stolen Wakeup）**——线程醒来拿到 `park_mutex`
+   时，任务可能已被其他运行中的 Worker 抢走，`queued_tasks` 再次 `<= 0`，用 `if` 会让线程误以为一定有任务或退出条件已成立。若提交线程把检查
+   `sleeping_workers > 0` 提前到 `queued_tasks += 1` 之前，就会破坏 Dekker `seq_cst` 协议的对称性：Worker 可能先登记
+   `sleeping_workers += 1` 并在提交者递增前读到 `queued_tasks <= 0` 决定睡下，而提交者此前又读到 `sleeping_workers == 0`
+   跳过 `cond_signal()`，最终导致任务已入队但所有 Worker 永久沉睡的**丢失唤醒（Lost Wakeup）**。
+
+   </details>

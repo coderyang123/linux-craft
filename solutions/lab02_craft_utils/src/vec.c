@@ -5,6 +5,7 @@
 #include "craft_utils/vec.h"
 
 #include <stdckdint.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -74,6 +75,22 @@ enum CraftErr craft_vec_push(craft_vec_t* v, const void* elem)
     {
         return CRAFT_ERR_INVALID_ARG;
     }
+    bool aliases = false;
+    size_t src_off = 0;
+    if (v->data != nullptr && v->cap > 0)
+    {
+        size_t cap_bytes = 0;
+        if (!ckd_mul(&cap_bytes, v->cap, v->elem_size))
+        {
+            auto buf_start = (uintptr_t)v->data;
+            auto src_addr = (uintptr_t)elem;
+            if (src_addr >= buf_start && (src_addr - buf_start) < cap_bytes)
+            {
+                aliases = true;
+                src_off = (size_t)(src_addr - buf_start);
+            }
+        }
+    }
     if (v->len == v->cap)
     {
         size_t need_cap = 0;
@@ -88,7 +105,8 @@ enum CraftErr craft_vec_push(craft_vec_t* v, const void* elem)
         }
     }
 
-    memcpy(v->data + (v->len * v->elem_size), elem, v->elem_size);
+    const void* src = aliases ? (const void*)(v->data + src_off) : elem;
+    memmove(v->data + (v->len * v->elem_size), src, v->elem_size);
     v->len += 1;
     return CRAFT_OK;
 }
@@ -153,7 +171,7 @@ enum CraftErr craft_vec_set_sized(
     size_t elem_size
 )
 {
-    if (v == nullptr || elem == nullptr || v->elem_size != elem_size)
+    if (v == nullptr || elem == nullptr || elem_size == 0 || v->elem_size != elem_size)
     {
         return CRAFT_ERR_INVALID_ARG;
     }
@@ -161,7 +179,7 @@ enum CraftErr craft_vec_set_sized(
     {
         return CRAFT_ERR_OUT_OF_RANGE;
     }
-    memcpy(v->data + (index * v->elem_size), elem, v->elem_size);
+    memmove(v->data + (index * v->elem_size), elem, v->elem_size);
     return CRAFT_OK;
 }
 

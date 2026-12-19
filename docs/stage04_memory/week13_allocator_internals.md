@@ -35,7 +35,7 @@
 +-------------------------------------------------------------------+
 标志位：
   P (PREV_INUSE, bit 0)      : 前驱相邻 Chunk 是否正在使用（决定 free 时能否向低地址合并）
-  M (IS_MMAPPED, bit 1)      : 本块是否直接由独立 mmap 分配（> 128 KiB 阈值）
+  M (IS_MMAPPED, bit 1)      : 本块是否直接由独立 mmap 分配（>= 128 KiB，即 M_MMAP_THRESHOLD）
   A (NON_MAIN_ARENA, bit 2)  : 是否归属于非主 Arena
 ```
 
@@ -47,12 +47,12 @@
 malloc(size)
    |
    +--> [1] Tcache (Per-Thread Cache, 无锁单链表)
-   |        64 个尺寸桶 (24B ~ 1032B，步长 16B)，每桶最多缓存 7 个 Chunk
+   |        64 个尺寸桶（64 位 payload 24B ~ 1032B，对应 chunk 总大小 32B ~ 1040B，步长 16B），每桶最多缓存 7 个 Chunk
    |        命中直接 O(1) 返回 —— 无需任何 Arena 锁！
    |
    +--> (Miss -> 竞争并持有 Arena Mutex 锁!)
    |
-   +--> [2] Fastbins (单链表，不合并相邻空闲块，16B ~ 160B)
+   +--> [2] Fastbins (单链表，不合并相邻空闲块；64 位最小 chunk 32B，默认上限 128B，可调最高 160B)
    |
    +--> [3] Small Bins (62 个精确尺寸双向链表，< 1024B，FIFO)
    |
@@ -76,14 +76,14 @@ malloc(size)
    节点）分配都要额外付出头部与对齐开销；而当请求跨越多个不同桶时，块分裂（Splitting）与合并（Coalescing）增加了额外的内存读写和分支预测失败。
 3. **跨线程 Arena 锁竞争**：一旦工作集超过 Tcache 单桶 7 个上限，或发生 **生产者线程分配、消费者线程释放**（Cross-Thread
    Free）模式，Tcache 命中率骤降，线程频繁撞上 Arena 互斥锁引发上下文切换与尾延迟毛刺（Tail Latency Spikes）。
-4. **不可控的延迟抖动**：释放某个块进入 Unsorted Bin 或触发 `malloc_consolidate()` 合并 Fastbins 时，原本期望 O (1)
-   的操作会突然退化为遍历链表的 O (N) 抖动。
+4. **不可控的延迟抖动**：释放某个块进入 Unsorted Bin 或触发 `malloc_consolidate()` 合并 Fastbins 时，原本期望 O(1)
+   的操作会突然退化为遍历链表的 O(N) 抖动。
 
 ---
 
 ## 2. 面向硬件的编程：CPU Cache 层次、64B 缓存行与伪共享
 
-写现代 C23 高性能分配器，不能只看算法时间复杂度 $O (1)$，必须敬畏真实 CPU 的存储层级延迟鸿沟：
+写现代 C23 高性能分配器，不能只看算法时间复杂度 $O(1)$，必须敬畏真实 CPU 的存储层级延迟鸿沟：
 
 | 存储层级            | 典型容量（每核/整片）  | 访问延迟（CPU 周期 / 纳秒） | 相对 L1 的速度倍率 |
 |:--------------------|:----------------------:|:---------------------------:|:------------------:|
@@ -145,6 +145,7 @@ L1 Cache！
 
 ```c
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 
 static constexpr size_t CACHE_LINE_BYTES = 64;

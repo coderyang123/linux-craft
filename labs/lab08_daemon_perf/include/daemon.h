@@ -23,8 +23,9 @@ typedef struct
     const char* log_file; // Background stdout/stderr destination (defaults to /dev/null)
 } craft_daemon_config_t;
 
-// Atomically opens/creates pid_file with O_CREAT | O_RDWR | O_CLOEXEC, acquires
-// a non-blocking exclusive flock(LOCK_EX | LOCK_NB), truncates, and writes the
+// Atomically opens/creates pid_file with O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW,
+// acquires a non-blocking exclusive flock(LOCK_EX | LOCK_NB), verifies the locked FD
+// still matches the path inode (retrying on unlink race), truncates, and writes the
 // current process PID. Returns an open lock FD on success (keep open for process
 // lifetime), or CRAFT_DAEMON_INVALID_FD on failure with errno preserved.
 [[nodiscard]] int craft_daemon_acquire_pidfile(const char* pid_file);
@@ -33,8 +34,12 @@ typedef struct
 void craft_daemon_release_pidfile(int lock_fd, const char* pid_file);
 
 // Transitions the process according to cfg:
-// - Background mode: classic double-fork, setsid(), umask(0), chdir(), FD cleanup,
-//   stdio redirection to /dev/null or log_file.
+// - Background mode: classic double-fork with an O_CLOEXEC readiness pipe, setsid(),
+//   umask(022), chdir(), FD cleanup, stdio redirection to /dev/null or log_file.
+//   The original parent blocks on the readiness pipe until the grandchild finishes
+//   initializing (including PID lock and signal installation): on success the parent
+//   exits with EXIT_SUCCESS; on failure the parent reaps the first child, sets errno,
+//   and returns false.
 // - Foreground mode: stays attached to parent/systemd, optionally chdir(work_dir).
 // In both modes, acquires cfg->pid_file (if provided) and installs signal handlers.
 [[nodiscard]] bool craft_daemonize(const craft_daemon_config_t* cfg, int* out_lock_fd);

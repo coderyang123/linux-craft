@@ -13,11 +13,17 @@
  *   cmake --build build --target test_craft_utils -j
  *   ctest --test-dir build -R lab02_m5_cli --output-on-failure -V
  *
- * 规则速览：
- *   - 解析前先将所有 opts[i].present = false, opts[i].value = nullptr，并将 *result 清零。
+ * 规则与边界契约：
+ *   - 参数校验：argc < 0、(argc > 0 && argv == nullptr)、argv[i] == nullptr (1 <= i < argc)
+ *     或 (opts == nullptr && opt_count > 0) 均返回 CRAFT_ERR_INVALID_ARG。
+ *     允许 argc == 0、opts == nullptr && opt_count == 0、result == nullptr。
+ *   - 原子提交：全部参数校验通过后才清空并写入 opts[i] 与 *result；出错时若 result != nullptr，
+ *     仅更新 result->error_arg（尽量不留下半成品状态）。
  *   - 遇到 "--" 后，后续所有参数无条件作为位置参数存入 result->positionals。
- *   - 长选项：--flag, --key=value, --key value
- *   - 短选项：-f, -k value, -k=value, -kvalue
+ *   - 单独的 "-" 视为位置参数。
+ *   - 长选项：--flag, --key=value, --key value；"--=val" 视为未知选项（CRAFT_ERR_NOT_FOUND）。
+ *   - 短选项：-f, -k value, -k=value, -kvalue；FLAG 不支持打包或附带值（如 -vf、-v=1 -> CRAFT_ERR_SYNTAX）。
+ *   - 重复选项采用后写覆盖语义（last-write-wins）。
  *   - 未知选项 -> result->error_arg = arg，返回 CRAFT_ERR_NOT_FOUND。
  *   - 缺少选项值或给 FLAG 赋了值 -> result->error_arg = arg，返回 CRAFT_ERR_SYNTAX。
  *   - 位置参数超过 CRAFT_CLI_MAX_POSITIONALS -> result->error_arg = arg，返回 CRAFT_ERR_OVERFLOW。

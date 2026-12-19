@@ -13,6 +13,7 @@ enum KvRespStatus : uint8_t
 typedef struct kv_buf
 {
     char* data;
+    size_t read_pos;
     size_t len;
     size_t cap;
 } kv_buf_t;
@@ -23,12 +24,28 @@ typedef struct kv_resp_cmd
     size_t argc;
     size_t cap;
     size_t consumed;
+    kv_buf_t scratch;
 } kv_resp_cmd_t;
 
 void kv_buf_init(kv_buf_t* buf);
 void kv_buf_free(kv_buf_t* buf);
 void kv_buf_clear(kv_buf_t* buf);
 void kv_buf_consume(kv_buf_t* buf, size_t n);
+
+[[nodiscard]] static inline const char* kv_buf_data(const kv_buf_t* buf)
+{
+    if (buf == nullptr || buf->data == nullptr)
+    {
+        return "";
+    }
+    return buf->data + buf->read_pos;
+}
+
+[[nodiscard]] static inline size_t kv_buf_len(const kv_buf_t* buf)
+{
+    return buf != nullptr ? buf->len : 0U;
+}
+
 [[nodiscard]] enum KvStatus kv_buf_reserve(kv_buf_t* buf, size_t extra);
 [[nodiscard]] enum KvStatus kv_buf_append(kv_buf_t* buf, const void* src, size_t n);
 [[nodiscard]] enum KvStatus kv_buf_append_str(kv_buf_t* buf, const char* s);

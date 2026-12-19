@@ -54,7 +54,8 @@ Linux 匿名管道并不是磁盘上的文件，而是内核在 `pipefs` 虚拟�
 ## 2. `dup2()` 文件描述符表重定向底层原理解析
 
 `int dup2(int oldfd, int newfd)` 的本质是 **原子性地让当前进程的第一级文件描述符表中 `newfd` 槽位指向 `oldfd` 所指向的同一个第二级
-`struct file`**（如果 `newfd` 原本已打开，内核会先静默关闭原 `newfd`；且新 `newfd` 的 `FD_CLOEXEC` 标志自动清零）。
+`struct file`**（当 `oldfd != newfd` 时，若 `newfd` 原本已打开，内核会先静默关闭原 `newfd`，且新 `newfd` 的 `FD_CLOEXEC`
+标志自动清零；若 `oldfd == newfd`，`dup2` 什么也不做，也不会清除 `FD_CLOEXEC`）。
 
 ### 2.1 `<`、`>`、`>>` 重定向内核过程
 
@@ -107,7 +108,7 @@ Shell 从左到右依次执行重定向，两条命令的 fd 表状态截然不�
 
 ### 3.1 零泄漏迭代构建算法（滑动 `prev_read_fd` 技巧）
 
-不需要预先分配一个包含 $2 (N-1)$ 个 fd 的二维数组并在每个子进程里双重循环关闭！采用 **滑动 `prev_read_fd` 状态机**
+不需要预先分配一个包含 $2(N-1)$ 个 fd 的二维数组并在每个子进程里双重循环关闭！采用 **滑动 `prev_read_fd` 状态机**
 ，在任意时刻父进程手中最多只持有上一条管道的读端与当前管道的一对 fd：
 
 ```c
@@ -116,14 +117,25 @@ Shell 从左到右依次执行重定向，两条命令的 fd 表状态截然不�
 #endif
 
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+static void cleanup_children(const pid_t pids[], size_t forked_count) {
+    for (size_t j = 0; j < forked_count; ++j) {
+        (void)kill(pids[j], SIGTERM);
+    }
+    for (size_t j = 0; j < forked_count; ++j) {
+        (void)waitpid(pids[j], nullptr, 0);
+    }
+}
 
 [[nodiscard]] bool run_pipeline_skeleton(char *const *const cmds[],
                                          size_t count) {
     int prev_read_fd = -1;
     pid_t pids[32] = {};
+    size_t forked_count = 0;
 
     for (size_t i = 0; i < count; ++i) {
         int pipe_fds[2] = {-1, -1};
@@ -132,25 +144,41 @@ Shell 从左到右依次执行重定向，两条命令的 fd 表状态截然不�
             if (prev_read_fd >= 0) {
                 close(prev_read_fd);
             }
+            cleanup_children(pids, forked_count);
             return false;
         }
 
         auto pid = fork();
-        if (pid == 0) {
+        if (pid < 0) {
             if (prev_read_fd >= 0) {
-                (void)dup2(prev_read_fd, STDIN_FILENO);
                 close(prev_read_fd);
             }
             if (has_next) {
-                close(pipe_fds[0]); // 子进程绝不持有当前管道读端
-                (void)dup2(pipe_fds[1], STDOUT_FILENO);
+                close(pipe_fds[0]);
                 close(pipe_fds[1]);
+            }
+            cleanup_children(pids, forked_count);
+            return false;
+        }
+        if (pid == 0) {
+            if (prev_read_fd >= 0) {
+                if (prev_read_fd != STDIN_FILENO) {
+                    (void)dup2(prev_read_fd, STDIN_FILENO);
+                    close(prev_read_fd);
+                }
+            }
+            if (has_next) {
+                close(pipe_fds[0]); // 子进程绝不持有当前管道读端
+                if (pipe_fds[1] != STDOUT_FILENO) {
+                    (void)dup2(pipe_fds[1], STDOUT_FILENO);
+                    close(pipe_fds[1]);
+                }
             }
             execvp(cmds[i][0], cmds[i]);
             _exit(127);
         }
 
-        pids[i] = pid;
+        pids[forked_count++] = pid;
         if (prev_read_fd >= 0) {
             close(prev_read_fd); // 上一条管道读端已交接给子进程 i，父进程立刻释放
         }
@@ -162,7 +190,7 @@ Shell 从左到右依次执行重定向，两条命令的 fd 表状态截然不�
         }
     }
 
-    for (size_t i = 0; i < count; ++i) {
+    for (size_t i = 0; i < forked_count; ++i) {
         (void)waitpid(pids[i], nullptr, 0);
     }
     return true;

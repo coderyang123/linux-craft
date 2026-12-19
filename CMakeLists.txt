@@ -13,10 +13,16 @@ add_compile_definitions(_GNU_SOURCE)
 # Global strict compiler flags
 add_compile_options(-Wall -Wextra -pedantic -g)
 
-# Optional runtime sanitizer build presets & starter/solution switch
+# Optional runtime sanitizer build presets, warning policy, & starter/solution switch
 option(CRAFT_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(CRAFT_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(CRAFT_USE_SOLUTIONS "Build reference solutions under solutions/ instead of starter labs where available" OFF)
+option(CRAFT_WERROR "Treat compiler warnings as errors" OFF)
+option(CRAFT_BENCHMARKS "Build and register benchmark runs separately from unit tests" OFF)
+
+if (CRAFT_WERROR)
+    add_compile_options(-Werror)
+endif ()
 
 if (CRAFT_ENABLE_ASAN AND CRAFT_ENABLE_TSAN)
     message(FATAL_ERROR "CRAFT_ENABLE_ASAN and CRAFT_ENABLE_TSAN cannot be enabled simultaneously.")

@@ -79,14 +79,35 @@ typedef struct
     const char* unit;
     uint64_t checksum;
     uint64_t aux_count;
+    bool ok;
 } bench_result_t;
 
 typedef struct
 {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    size_t expected;
+    size_t arrived;
+    bool go;
+    bool abort;
+} fs_start_gate_t;
+
+typedef struct
+{
     _Atomic uint64_t* counter;
-    pthread_barrier_t* barrier;
+    fs_start_gate_t* gate;
     uint64_t iterations;
 } fs_worker_arg_t;
+
+[[nodiscard]] static size_t detect_cache_line_bytes()
+{
+    auto detected = sysconf(_SC_LEVEL1_DCACHE_LINESIZE);
+    if (detected > 0)
+    {
+        return (size_t)detected;
+    }
+    return CACHE_LINE_BYTES;
+}
 
 typedef uint64_t (*cache_kernel_fn_t)(const uint64_t*, size_t, size_t);
 typedef bool (*syscall_kernel_fn_t)(int, size_t, uint64_t*);
@@ -206,6 +227,7 @@ typedef bool (*syscall_kernel_fn_t)(int, size_t, uint64_t*);
         .unit = "GiB/s",
         .checksum = checksum,
         .aux_count = MATRIX_ELEMS * MATRIX_PASSES,
+        .ok = true,
     };
 }
 
@@ -213,14 +235,33 @@ typedef bool (*syscall_kernel_fn_t)(int, size_t, uint64_t*);
 // Benchmark 2: Cache-Line False Sharing (Adjacent vs alignas(64) Padded)
 // ============================================================================
 
+[[nodiscard]] static bool wait_start_gate(fs_start_gate_t* gate)
+{
+    (void)pthread_mutex_lock(&gate->mu);
+    ++gate->arrived;
+    if (gate->arrived == gate->expected)
+    {
+        (void)pthread_cond_broadcast(&gate->cv);
+    }
+    while (!gate->go && !gate->abort)
+    {
+        (void)pthread_cond_wait(&gate->cv, &gate->mu);
+    }
+    bool should_run = gate->go && !gate->abort;
+    (void)pthread_mutex_unlock(&gate->mu);
+    return should_run;
+}
+
 static void* worker_false_sharing_naive(void* raw_arg)
 {
     auto arg = (const fs_worker_arg_t*)raw_arg;
-    (void)pthread_barrier_wait(arg->barrier);
+    if (!wait_start_gate(arg->gate))
+    {
+        return nullptr;
+    }
     for (uint64_t i = 0; i < arg->iterations; ++i)
     {
-        auto cur = atomic_load_explicit(arg->counter, memory_order_relaxed);
-        atomic_store_explicit(arg->counter, cur + 1ULL, memory_order_release);
+        (void)atomic_fetch_add_explicit(arg->counter, 1ULL, memory_order_relaxed);
     }
     return nullptr;
 }
@@ -228,11 +269,13 @@ static void* worker_false_sharing_naive(void* raw_arg)
 static void* worker_false_sharing_optimized(void* raw_arg)
 {
     auto arg = (const fs_worker_arg_t*)raw_arg;
-    (void)pthread_barrier_wait(arg->barrier);
+    if (!wait_start_gate(arg->gate))
+    {
+        return nullptr;
+    }
     for (uint64_t i = 0; i < arg->iterations; ++i)
     {
-        auto cur = atomic_load_explicit(arg->counter, memory_order_relaxed);
-        atomic_store_explicit(arg->counter, cur + 1ULL, memory_order_release);
+        (void)atomic_fetch_add_explicit(arg->counter, 1ULL, memory_order_relaxed);
     }
     return nullptr;
 }
@@ -249,10 +292,21 @@ static void* worker_false_sharing_optimized(void* raw_arg)
         atomic_init(&padded_counters[i].count, 0ULL);
     }
 
-    pthread_barrier_t barrier = {};
-    if (pthread_barrier_init(&barrier, nullptr, (unsigned int)(FS_THREADS + 1)) != 0)
+    fs_start_gate_t gate = {
+        .expected = FS_THREADS,
+        .arrived = 0,
+        .go = false,
+        .abort = false,
+    };
+    if (pthread_mutex_init(&gate.mu, nullptr) != 0)
     {
-        (void)fprintf(stderr, "[ERROR] pthread_barrier_init failed\n");
+        (void)fprintf(stderr, "[ERROR] pthread_mutex_init failed\n");
+        return (bench_result_t){};
+    }
+    if (pthread_cond_init(&gate.cv, nullptr) != 0)
+    {
+        (void)pthread_mutex_destroy(&gate.mu);
+        (void)fprintf(stderr, "[ERROR] pthread_cond_init failed\n");
         return (bench_result_t){};
     }
 
@@ -260,31 +314,51 @@ static void* worker_false_sharing_optimized(void* raw_arg)
     fs_worker_arg_t args[FS_THREADS] = {};
     auto worker_fn = optimized ? worker_false_sharing_optimized : worker_false_sharing_naive;
 
+    size_t spawned = 0;
     for (size_t i = 0; i < FS_THREADS; ++i)
     {
         args[i] = (fs_worker_arg_t){
             .counter = optimized ? &padded_counters[i].count : &naive_counters[i].count,
-            .barrier = &barrier,
+            .gate = &gate,
             .iterations = FS_ITERS_PER_THREAD,
         };
         if (pthread_create(&threads[i], nullptr, worker_fn, &args[i]) != 0)
         {
             (void)fprintf(stderr, "[ERROR] pthread_create failed at thread %zu\n", i);
-            exit(EXIT_FAILURE);
+            (void)pthread_mutex_lock(&gate.mu);
+            gate.abort = true;
+            (void)pthread_cond_broadcast(&gate.cv);
+            (void)pthread_mutex_unlock(&gate.mu);
+            for (size_t j = 0; j < spawned; ++j)
+            {
+                (void)pthread_join(threads[j], nullptr);
+            }
+            (void)pthread_cond_destroy(&gate.cv);
+            (void)pthread_mutex_destroy(&gate.mu);
+            return (bench_result_t){};
         }
+        ++spawned;
     }
 
     struct timespec t0 = {};
     struct timespec t1 = {};
-    (void)pthread_barrier_wait(&barrier);
+    (void)pthread_mutex_lock(&gate.mu);
+    while (gate.arrived < gate.expected)
+    {
+        (void)pthread_cond_wait(&gate.cv, &gate.mu);
+    }
     (void)clock_gettime(CLOCK_MONOTONIC, &t0);
+    gate.go = true;
+    (void)pthread_cond_broadcast(&gate.cv);
+    (void)pthread_mutex_unlock(&gate.mu);
 
-    for (size_t i = 0; i < FS_THREADS; ++i)
+    for (size_t i = 0; i < spawned; ++i)
     {
         (void)pthread_join(threads[i], nullptr);
     }
     (void)clock_gettime(CLOCK_MONOTONIC, &t1);
-    (void)pthread_barrier_destroy(&barrier);
+    (void)pthread_cond_destroy(&gate.cv);
+    (void)pthread_mutex_destroy(&gate.mu);
 
     uint64_t total = 0;
     for (size_t i = 0; i < FS_THREADS; ++i)
@@ -304,6 +378,7 @@ static void* worker_false_sharing_optimized(void* raw_arg)
         .unit = "M ops/s",
         .checksum = total,
         .aux_count = total,
+        .ok = true,
     };
 }
 
@@ -324,6 +399,11 @@ static void* worker_false_sharing_optimized(void* raw_arg)
             {
                 continue;
             }
+            return false;
+        }
+        if (n == 0)
+        {
+            errno = EIO;
             return false;
         }
         offset += (size_t)n;
@@ -348,6 +428,10 @@ static void* worker_false_sharing_optimized(void* raw_arg)
             if (n < 0 && errno == EINTR)
             {
                 continue;
+            }
+            if (n == 0)
+            {
+                errno = EIO;
             }
             *out_calls = syscalls;
             return false;
@@ -420,6 +504,7 @@ static void* worker_false_sharing_optimized(void* raw_arg)
         .unit = "MiB/s",
         .checksum = (uint64_t)SYSCALL_TOTAL_BYTES,
         .aux_count = syscalls,
+        .ok = true,
     };
 }
 
@@ -591,21 +676,34 @@ int main(int argc, char* argv[])
             FS_THREADS,
             FS_ITERS_PER_THREAD
         );
+        const size_t detected_line = detect_cache_line_bytes();
         printf(
-            "      Layout: naive sizeof=%zuB (same 64B line) vs padded alignas(64) sizeof=%zuB\n",
+            "      Layout: naive sizeof=%zuB (same %zuB line) vs padded alignas(%zu) sizeof=%zuB"
+            " (detected L1D line=%zuB)\n",
             sizeof(naive_counter_t),
-            sizeof(padded_counter_t)
+            CACHE_LINE_BYTES,
+            CACHE_LINE_BYTES,
+            sizeof(padded_counter_t),
+            detected_line
         );
 
         if (mode == CRAFT_PERF_MODE_COMPARE)
         {
             auto r_naive = run_false_sharing_bench(false);
             auto r_opt = run_false_sharing_bench(true);
+            if (!r_naive.ok || !r_opt.ok)
+            {
+                return EXIT_FAILURE;
+            }
             print_compare_pair("Atomic Counters", &r_naive, &r_opt, "ops");
         }
         else
         {
             auto r = run_false_sharing_bench(mode == CRAFT_PERF_MODE_OPTIMIZED);
+            if (!r.ok)
+            {
+                return EXIT_FAILURE;
+            }
             print_single_result(
                 "Atomic Counters",
                 mode == CRAFT_PERF_MODE_OPTIMIZED ? "optimized" : "naive",
@@ -628,11 +726,19 @@ int main(int argc, char* argv[])
         {
             auto r_naive = run_syscall_bench(false);
             auto r_opt = run_syscall_bench(true);
+            if (!r_naive.ok || !r_opt.ok)
+            {
+                return EXIT_FAILURE;
+            }
             print_compare_pair("Buffered I/O", &r_naive, &r_opt, "syscalls");
         }
         else
         {
             auto r = run_syscall_bench(mode == CRAFT_PERF_MODE_OPTIMIZED);
+            if (!r.ok)
+            {
+                return EXIT_FAILURE;
+            }
             print_single_result(
                 "Buffered I/O",
                 mode == CRAFT_PERF_MODE_OPTIMIZED ? "optimized" : "naive",

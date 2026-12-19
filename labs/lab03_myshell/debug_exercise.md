@@ -1,8 +1,8 @@
 # 阶段三实战排错演练：管道死锁、僵尸进程堆积与 SIGPIPE 信号安全
 
 > **实验目标**：通过亲手构造并诊断 Linux 系统编程中最具杀伤力的 3 类生产级故障——
-> **未关闭管道写端导致的永久挂起（Deadlock）**、 **未回收子进程导致的僵尸进程堆积（Zombie Leak）**、以及 **SIGPIPE
-异常崩溃与异步信号不安全（Async-Signal-Unsafe）死锁**，熟练运用 `strace`、`/proc/<PID>/fd`、`ps` 与 `gdb` 完成底层根因定位。
+> **未关闭管道写端导致的永久挂起（Deadlock）**、**未回收子进程导致的僵尸进程堆积（Zombie Leak）**、以及 **SIGPIPE
+> 异常崩溃与异步信号不安全（Async-Signal-Unsafe）死锁**，熟练运用 `strace`、`/proc/<PID>/fd`、`ps` 与 `gdb` 完成底层根因定位。
 
 ---
 
@@ -15,7 +15,7 @@
 
 - 只有当 **全系统所有指向该管道写端的文件描述符全部关闭**（`writers == 0`）且缓冲区数据读空时，读端的 `read()` 才会返回 `0`
   （EOF）。
-- 经过 `fork()` 后，父子进程各自继承了 `pipe_fds[0]` 和 `pipe_fds[1]`。如果父进程（或消费端子进程） **忘记关闭未使用的写端
+- 经过 `fork()` 后，父子进程各自继承了 `pipe_fds[0]` 和 `pipe_fds[1]`。如果父进程（或消费端子进程）**忘记关闭未使用的写端
   `pipe_fds[1]`**，即使生产端子进程已经退出，内核中的 `writers` 计数仍然大于 `0`，消费端的 `read()` 将永远阻塞在内核
   `pipe_read` 等待队列中！
 
@@ -75,7 +75,7 @@ int main() {
 
 1. 编译并运行复现卡死：
    ```bash
-   gcc -std=c23 -Wall -Wextra -pedantic -g /tmp/bug_pipe_hang.c -o /tmp/bug_pipe_hang
+   gcc-14 -std=c23 -Wall -Wextra -pedantic -g /tmp/bug_pipe_hang.c -o /tmp/bug_pipe_hang
    /tmp/bug_pipe_hang
    ```
    **现象**：终端打印 `parent read: hello from child` 后便 **永久卡死**，不会退出！
@@ -147,7 +147,7 @@ int main() {
 
 1. 编译并后台启动：
    ```bash
-   gcc -std=c23 -Wall -Wextra -pedantic -g /tmp/bug_zombie.c -o /tmp/bug_zombie
+   gcc-14 -std=c23 -Wall -Wextra -pedantic -g /tmp/bug_zombie.c -o /tmp/bug_zombie
    /tmp/bug_zombie &
    ```
 2. 立即观测僵尸进程状态与 `/proc` 元数据：
@@ -163,10 +163,10 @@ int main() {
 4. 尝试用 `kill -9 <ZOMBIE_PID>` 清理僵尸进程： **现象**：僵尸进程 **纹丝不动**！因为它早已死亡，根本无法响应任何信号；唯一能清理它的方法是让父进程调用
    `waitpid()`，或者终止父进程（使其被 PID 1 / subreaper 领养并立即回收）。
 
-### 2.4 工业级修复方案
+### 2.4 可靠信号回收方案
 
-在父进程中通过 `sigaction()` 注册 `SIGCHLD` 处理器，仅置位 `volatile sig_atomic_t` 标志（或在事件循环中直接调用），随后用 **
-`while (waitpid(-1, &status, WNOHANG) > 0)` 循环**一次性收割所有同时退出的子进程（切忌只调用一次 `waitpid`
+在父进程中通过 `sigaction()` 注册 `SIGCHLD` 处理器，仅置位 `volatile sig_atomic_t` 标志（或在事件循环中直接调用），随后用
+**`while (waitpid(-1, &status, WNOHANG) > 0)` 循环** 一次性收割所有同时退出的子进程（切忌只调用一次 `waitpid`
 ，因为标准信号不排队，多个子进程同时退出可能合并为单次 `SIGCHLD`！）。
 对照阅读 `labs/lab03_myshell/src/jobs.c` 中的 `reap_zombies()` 与 `labs/lab03_myshell/src/main.c` 中的 `on_sigchld()`
 实现。
@@ -236,7 +236,7 @@ int main(int argc, char *argv[]) {
 
 1. 编译并执行默认模式（未屏蔽 `SIGPIPE`）：
    ```bash
-   gcc -std=c23 -Wall -Wextra -pedantic -g /tmp/bug_sigpipe.c -o /tmp/bug_sigpipe
+   gcc-14 -std=c23 -Wall -Wextra -pedantic -g /tmp/bug_sigpipe.c -o /tmp/bug_sigpipe
    /tmp/bug_sigpipe
    echo "Exit code: $?"
    ```
@@ -253,13 +253,78 @@ int main(int argc, char *argv[]) {
    ```
    进程没有崩溃，而是优雅地捕获了 `EPIPE` 错误码。
 3. 验证 `myshell` 管道中的 `SIGPIPE` 协作（先在仓库根目录执行
-   `cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug && cmake --build build --target myshell -j`）：
+   `cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14 && cmake --build build --target myshell -j`）：
    启动 `./build/bin/myshell`，运行：
    ```text
    myshell:/path$ yes | head -n 3
    ```
    观察：`head -n 3` 读完 3 行后立即关闭管道读端退出，上游 `yes` 收到内核恢复为 `SIG_DFL` 的 `SIGPIPE`
    并立刻终止，整个管道瞬间完成而不会无限卡死。
+
+### 3.4 复现异步信号不安全死锁（`malloc`/`printf` 重入）
+
+将以下代码保存为 `/tmp/bug_signal_deadlock.c`，亲眼复现在信号处理函数中调用 `malloc()`/`printf()` 触发的自死锁：
+
+```c
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+static void bad_handler(int) {
+    /* [故意植入的 BUG]：malloc/free 与 printf 均非 Async-Signal-Safe！ */
+    void *p = malloc(64);
+    printf("in signal handler, p=%p\n", p);
+    free(p);
+}
+
+int main() {
+    struct sigaction sa = {};
+    sa.sa_handler = bad_handler;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGALRM, &sa, nullptr);
+
+    struct itimerval it = {
+        .it_interval = {0, 200},
+        .it_value = {0, 200},
+    };
+    (void)setitimer(ITIMER_REAL, &it, nullptr);
+
+    for (unsigned long i = 0;; ++i) {
+        void *q = malloc(128);
+        if (q == nullptr) {
+            _exit(1);
+        }
+        free(q);
+        if ((i & 0xFFFFFUL) == 0) {
+            static constexpr char dot = '.';
+            (void)write(STDOUT_FILENO, &dot, 1);
+        }
+    }
+}
+```
+
+编译并以 5 秒超时运行（卡死时可用 `gdb -batch -ex bt -p $(pgrep -n bug_signal_deadlock)` 亲眼看到主线程与 `bad_handler`
+死锁在同一把 `malloc` / `_IO_flockfile` 锁上）：
+
+```bash
+gcc-14 -std=c23 -Wall -Wextra -pedantic -g /tmp/bug_signal_deadlock.c -o /tmp/bug_signal_deadlock
+timeout 5 /tmp/bug_signal_deadlock; echo "Exit code: $?"  # 124 表示触发超时（已自死锁！）
+```
+
+### 3.5 清理临时文件
+
+```bash
+rm -f /tmp/bug_pipe_hang.c /tmp/bug_pipe_hang \
+      /tmp/bug_zombie.c /tmp/bug_zombie \
+      /tmp/bug_sigpipe.c /tmp/bug_sigpipe \
+      /tmp/bug_signal_deadlock.c /tmp/bug_signal_deadlock
+```
 
 ---
 
@@ -274,3 +339,20 @@ int main(int argc, char *argv[]) {
 4. 查阅 `man 7 signal-safety`，列出至少 5 个**异步信号安全（Async-Signal-Safe）**的系统调用，并解释为何
    `labs/lab03_myshell/src/main.c` 中的 `on_sigchld()` 仅修改 `volatile sig_atomic_t g_sigchld_pending` 而不直接调用
    `reap_zombies()` 或 `printf()`。
+
+<details>
+<summary>参考提示 / 答案</summary>
+
+1. **父子双调 `setpgid`**：`fork()` 后父子调度顺序不确定。若仅在子进程调用，父进程可能抢先执行 `tcsetpgrp(tty, pgid)`
+   失败；若仅在父进程调用，子进程可能抢先 `execvp()`，导致父进程 `setpgid` 返回 `EACCES`。（此外 `lab03_myshell` 还结合了
+   `O_CLOEXEC` 同步屏障管道消除启动瞬间 `SIGTTIN` 竞态。）
+2. **忽略 `SIGTTOU`**：前台作业接管终端后，Shell 暂时处于**后台进程组**。POSIX 规定后台进程组调用 `tcsetpgrp()` 会被内核发送
+   `SIGTTOU` 并**暂停（Stop）**；因此交互式 Shell 必须忽略 `SIGTTOU`，才能在作业结束/暂停后安全夺回终端控制权。
+3. **内建命令执行位置**：`cd`/`export`/`exit` 修改的是 **Shell 进程自身**的 CWD、环境变量和退出状态，若放子进程执行，子进程退出后父
+   Shell 状态完全不受影响；而在 `help | grep cd` 管道中，各阶段需要并行连接匿名管道并在独立 FD 环境中运行，因此像外部命令一样在子进程中执行并用
+   `_exit()` 结束。
+4. **Async-Signal-Safety**：常见异步信号安全调用有 `write`、`_exit`、`waitpid`、`kill`、`close`、`sigprocmask`、`read` 等。
+   `printf`/`malloc` 内部持有非递归锁，`reap_zombies()` 会更新全局作业表并可能打印消息，在信号处理器中直接调用会导致自死锁或数据结构撕裂；因此仅置位
+   `volatile sig_atomic_t` 标志位，交由主循环同步收割。
+
+</details>

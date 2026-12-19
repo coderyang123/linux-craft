@@ -1,7 +1,10 @@
 # 阶段四（第 12~15 周）：Linux 内存管理深度剖析与高性能 Slab 内存池实战
 
-> **阶段定位**：打通从 CPU 硬件 MMU/TLB/多级页表、Linux 虚拟内存子系统（VMA/按需分页/系统调用）、glibc `ptmalloc2` 内部机理，到亲手用纯
-> Modern C23 构建工业级多尺寸分级 Slab 内存池（`lab04_mempool`）的完整底层链路。
+> **阶段定位**：打通从 CPU 硬件 MMU/TLB/多级页表、Linux 虚拟内存子系统（VMA/按需分页/系统调用）、glibc `ptmalloc2` 内部机理，到使用纯
+> Modern C23 构建单线程多尺寸分级 Slab 内存池（`lab04_mempool`）的完整底层链路。
+>
+> **练习模式**：不同于阶段二（TDD 留空骨架），**阶段三至阶段九**采用 **完整参考实现 walkthrough + 故障排错实验（
+> `debug_exercise.md`）+ 进阶拓展挑战** 模式。
 
 ---
 
@@ -30,17 +33,23 @@
 ## 快速构建与验证
 
 顶层 `CMakeLists.txt` 已默认启用 `labs/lab04_mempool`（产物输出至 `build/bin/test_mempool` 与
-`build/lib/libcraft_mempool.a`），推荐直接在仓库根目录构建与验证（性能基准务必使用 `Release` 模式）：
+`build/lib/libcraft_mempool.a`）。性能基准已门控在 `--bench` 与 `-DCRAFT_BENCHMARKS=ON`（`lab04_mempool_bench`
+）之后，日常单元测试默认不跑耗时压测：
 
 ```bash
-# 1. 仓库根目录统一构建并运行测试与基准对比（加 -V 显示基准输出）
-cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build-release --target test_mempool -j
-ctest --test-dir build-release -R lab04_mempool_test --output-on-failure -V
-# 或直接运行：./build-release/bin/test_mempool
+# 1. 仓库根目录统一构建并运行单元测试（Debug 模式）
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14
+cmake --build build --target test_mempool -j
+ctest --test-dir build -R lab04_mempool_test --output-on-failure -V
 
-# 2. 若仅需独立构建 lab04_mempool（请在仓库根目录执行）：
-cmake -S labs/lab04_mempool -B build-lab04 -DCMAKE_BUILD_TYPE=Release
+# 2. 运行性能基准（务必使用 Release 或 RelWithDebInfo 模式，并传 --bench 或开启 CRAFT_BENCHMARKS）
+cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-14 -DCRAFT_BENCHMARKS=ON
+cmake --build build-release --target test_mempool -j
+ctest --test-dir build-release -R lab04_mempool_bench --output-on-failure -V
+# 或直接运行：./build-release/bin/test_mempool --bench
+
+# 3. 若仅需独立构建 lab04_mempool（请在仓库根目录执行）：
+cmake -S labs/lab04_mempool -B build-lab04 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-14
 cmake --build build-lab04 -j
 ctest --test-dir build-lab04 --output-on-failure -V
 ```

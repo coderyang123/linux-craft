@@ -1,7 +1,8 @@
-# 阶段三（第十一周）：工业级 C23 Mini-Shell（`lab03_myshell`）架构全景与调试实战指南
+# 阶段三（第十一周）：Modern C23 交互式 Mini-Shell（`lab03_myshell`）架构全景与调试实战指南
 
 > **模块目标**：将第 7~10 周的 VFS 文件 I/O、进程生命周期、可靠信号、作业控制与 N 级管道技术全部融会贯通，完整走读
-> `labs/lab03_myshell/` 的模块化架构、内存所有权边界、核心竞态防护逻辑，并掌握针对多进程 Shell 的 GDB / `strace` / Sanitizer
+> `labs/lab03_myshell/` 的模块化架构、内存所有权边界、核心竞态防护逻辑，并掌握针对多进程 Shell 的 GDB / `strace` /
+> Sanitizer
 > 调试方法论。
 
 ---
@@ -72,7 +73,8 @@ labs/lab03_myshell/
 │   ├── exec.c               # 单内建安全重定向、N 级 pipe2 链、前台等待与终端交接
 │   └── main.c               # 交互/非交互双模式 REPL、sigaction 信号配置与僵尸回收入口
 └── tests/
-    └── test_parser.c        # 覆盖普通命令、引号转义、多级管道、重定向、后台、语法错误与上限的单元测试
+    ├── test_parser.c            # 覆盖普通命令、引号转义、多级管道、重定向、后台、语法错误与上限的单元测试
+    └── test_shell_integration.c # 端到端集成测试（管道、重定向、内建与 fd 恢复、退出码、SIGPIPE、后台回收与 NUL 边界）
 ```
 
 ---
@@ -116,10 +118,12 @@ labs/lab03_myshell/
 - **交互式 Shell 启动**：通过 `sigaction()` 安装 `SIGCHLD` 处理器（`SA_RESTART`，内部仅置位
   `volatile sig_atomic_t g_sigchld_pending = 1`），并忽略 `SIGINT`、`SIGQUIT`、`SIGTSTP`、`SIGTTIN`、`SIGTTOU`
   。随后建立独立进程组并接管前台控制权。
-- **子进程隔离**：每个 `fork()` 出来的子进程立刻调用 `setpgid()` 与 `reset_child_signals()` 将全部信号恢复为 `SIG_DFL`，确保
-  `Ctrl+C`、`Ctrl+Z` 与 `SIGPIPE` 在子命令中按标准 POSIX 行为工作。
-- **前台等待恢复**：`wait_for_foreground_job()` 在进入前台等待循环前把终端交给 `pgid`，使用
-  `waitpid(-pgid, &status, WUNTRACED)` 监听退出或 `Ctrl+Z` 暂停（暂停时自动登记入作业表），无论正常结束还是被暂停，最终必然调用
+- **子进程隔离与 `SIGTTIN` 同步屏障**：`execute_pipeline()` 在 `fork()` 前创建一对带 `O_CLOEXEC` 的同步屏障管道
+  `sync_fds`，确保父进程先完成 `setpgid()` 与前台 `tcsetpgrp()` 交接并关闭写端释放屏障后，子进程才调用 `execvp()`
+  ，彻底消除前台作业启动瞬间的 `SIGTTIN` 竞态。每个子进程同时调用 `setpgid()` 与 `reset_child_signals()` 将信号恢复为
+  `SIG_DFL`，确保 `Ctrl+C`、`Ctrl+Z` 与 `SIGPIPE` 在子命令中按标准 POSIX 行为工作。
+- **前台等待与 `last_pid` 退出码**：`wait_for_foreground_job()` 在前台等待期间通过 `last_pid`（流水线最后一个阶段的子进程
+  PID）精确记录整条管道的退出状态；暂停时将作业连同 `last_pid` 登记入作业表，无论正常结束还是被暂停，最终必然调用
   `tcsetpgrp(ctx->tty_fd, ctx->shell_pgid)` 将终端控制权归还给 Shell。
 
 ---
@@ -128,28 +132,29 @@ labs/lab03_myshell/
 
 ### 4.1 统一编译与运行 CTest 单元测试
 
-顶层 `CMakeLists.txt` 已默认包含 `labs/lab03_myshell`（输出产物位于 `build/bin/myshell` 与
-`build/bin/test_myshell_parser`）。在 Ubuntu 24.04（GCC 13/14 或 Clang 19+ + CMake 3.25+）环境中执行：
+顶层 `CMakeLists.txt` 已默认包含 `labs/lab03_myshell`（输出产物位于 `build/bin/myshell`、`build/bin/test_myshell_parser` 与
+`build/bin/test_shell_integration`）。在 Ubuntu 24.04（GCC 14+ 即 `gcc-14`，或 Clang 19+ + CMake 3.25+）环境中执行：
 
 ```bash
 # 仓库根目录统一配置与编译 lab03_myshell
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build build --target myshell test_myshell_parser -j
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14
+cmake --build build --target myshell test_myshell_parser test_shell_integration -j
 
-# 运行解析器单元测试
-ctest --test-dir build -R lab03_myshell_parser_test --output-on-failure
+# 运行解析器单元测试与端到端集成测试（覆盖管道、重定向、内建、退出码、SIGPIPE、后台回收）
+ctest --test-dir build -R "lab03_myshell_" --output-on-failure
 ```
 
 > 若希望独立构建，也可执行
-> `cmake -S labs/lab03_myshell -B build-lab03 -DCMAKE_BUILD_TYPE=Debug && cmake --build build-lab03 -j`（此时产物位于
-> `./build-lab03/myshell`）。
+>
+> `cmake -S labs/lab03_myshell -B build-lab03 -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14 && cmake --build build-lab03 -j`
+> （此时产物位于 `./build-lab03/myshell`）。
 
 ### 4.2 启用 AddressSanitizer + UndefinedBehaviorSanitizer 严格体检
 
 ```bash
-cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCRAFT_ENABLE_ASAN=ON
-cmake --build build-asan --target myshell test_myshell_parser -j
-ctest --test-dir build-asan -R lab03_myshell_parser_test --output-on-failure
+cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14 -DCRAFT_ENABLE_ASAN=ON
+cmake --build build-asan --target myshell test_myshell_parser test_shell_integration -j
+ctest --test-dir build-asan -R "lab03_myshell_" --output-on-failure
 ```
 
 ### 4.3 端到端功能回归清单

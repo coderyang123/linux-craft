@@ -2,6 +2,9 @@
 
 > **实验目标**：通过亲手完成 3 个源自真实 Linux 生产环境的深度排错与调优实验，彻底掌握 GDB Core Dump 事后尸检流程、64
 > 字节缓存行伪共享量化定位，以及 `strace -c` 系统调用热点剖析。
+>
+> **编译器提示**：Ubuntu 24.04 默认 `gcc` 为 13.3（仅支持 `-std=c2x` 且缺少 `<stdckdint.h>`），单文件命令统一使用
+> `gcc-14 -std=c23`（或 Clang 19+）。
 
 ---
 
@@ -20,7 +23,8 @@ ctest --test-dir build -R lab08_daemon_test --output-on-failure
 ```
 
 > 若采用单实验独立构建（
-> `cmake -S labs/lab08_daemon_perf -B build-lab08 -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build build-lab08 -j`），将下方
+> `cmake -S labs/lab08_daemon_perf -B build-lab08 -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build build-lab08 -j`
+> ），将下方
 > `./build/bin/perf_arena` 替换为 `./build-lab08/perf_arena` 即可。
 
 ---
@@ -71,7 +75,7 @@ GDB 精准还原崩溃瞬间的源码行、调用栈与变量现场。
    }
    EOF
 
-   gcc -std=c23 -Wall -Wextra -pedantic -g -O0 /tmp/crash_demo.c -o /tmp/crash_demo
+   gcc-14 -std=c23 -Wall -Wextra -pedantic -g -O0 /tmp/crash_demo.c -o /tmp/crash_demo
    ```
 
 2. **开启当前会话 Core Dump 转储并检查内核 `core_pattern`**：
@@ -128,12 +132,16 @@ GDB 精准还原崩溃瞬间的源码行、调用栈与变量现场。
    ```
 2. **观察输出结果**：
     - `naive` 布局：`sizeof(naive_counter_t) == 8`，4 个 `_Atomic uint64_t` 紧密排列在同一个 **64 字节缓存行**
-      内。每次某核写入都会触发 MESI 协议 RFO 消息使其他 3 核的 L1 缓存行失效，产生剧烈的缓存行乒乓弹跳（Cache-Line
-      Ping-Pong）。
+      内；基准线程使用 `atomic_fetch_add_explicit(..., 1ULL, memory_order_relaxed)` 高频累加（同时通过
+      `sysconf(_SC_LEVEL1_DCACHE_LINESIZE)` 探测宿主缓存行大小）。每次某核写入都会触发 MESI 协议 RFO 消息使其他 3 核的 L1
+      缓存行失效，产生剧烈的缓存行乒乓弹跳（Cache-Line Ping-Pong）。
     - `optimized` 布局：使用 C23 原生 `alignas(64)` 将每个计数器独占 64 字节缓存行（`sizeof(padded_counter_t) == 64`），4
       个核心各自以 Exclusive/Modified 状态全速本地写入。
     - **预期现象**：在多核 CPU 上可稳定观测到 **5x ~ 25x** 以上的显著加速比，且两种模式最终 `checksum`（`320,000,000`）完全一致！
 3. **进阶硬件计数器验证（原生 Linux 或开启 perf 的环境）**：
+   > **构建与权限提示**：请使用 `RelWithDebInfo` 构建（`-O0` 的 Debug 构建会严重扭曲基准数据；`run_perf_profile.sh` 会自动探测
+   Debug 路径并告警，并先探测硬件 `cycles` PMU 可用性、记录 `perf record` stderr）。若遇权限受限，建议设置
+   `sudo sysctl -w kernel.perf_event_paranoid=1`（仅在需要采集内核符号时临时设为 `-1`，**采集完成后请务必恢复**）。
    ```bash
    # 对比缓存失效次数与 IPC 指标变化
    perf stat -e cycles,instructions,cache-misses,L1-dcache-load-misses -- \
@@ -142,7 +150,7 @@ GDB 精准还原崩溃瞬间的源码行、调用栈与变量现场。
    perf stat -e cycles,instructions,cache-misses,L1-dcache-load-misses -- \
      ./build/bin/perf_arena --mode=optimized --bench=false-sharing
    ```
-   也可以直接运行自动化剖析脚本采集全量对比与火焰图数据：
+   也可以直接运行自动化剖析脚本采集全量对比与火焰图数据（支持传入独立构建路径 `./build-lab08/perf_arena`）：
    ```bash
    ./labs/lab08_daemon_perf/scripts/run_perf_profile.sh ./build/bin/perf_arena
    ```
@@ -182,10 +190,63 @@ GDB 精准还原崩溃瞬间的源码行、调用栈与变量现场。
 
 1. **守护进程原理**：经典双 `fork` 中，为什么第一次 `fork` + `setsid()` 之后，还必须进行 **第二次 `fork`**？如果不做第二次
    `fork`，在什么边界场景下会引发严重生产故障？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   第一次 `fork()` + `setsid()` 后的子进程是**新会话首进程（Session Leader，PID == SID）**。根据 POSIX/System V 语义，无控制终端的
+   Session Leader 一旦意外在未带 `O_NOCTTY` 标志的情况下 `open()` 了某个终端设备（如 `/dev/ttyS0`
+   或伪终端），内核就会自动将其重新绑定为控制终端！执行第二次 `fork()` 并让中间进程退出后，真正驻留的孙进程**不再是 Session
+   Leader**（PID != SID），内核从机制上永久杜绝了它重新获取控制终端、进而被终端断开 `SIGHUP` 杀死的可能。
+
+   </details>
+
 2. **PID 文件锁竞态**：在 `craft_daemon_acquire_pidfile()` 中，为什么 **绝对不能**在 `open()` 时携带 `O_TRUNC` 标志？而在
-   `craft_daemon_release_pidfile()` 中，为什么必须先 `unlink(pid_file)` 再 `flock(LOCK_UN)` / `close()`？
+   `craft_daemon_release_pidfile()` 中，为什么必须先 `unlink(pid_file)` 再 `flock(LOCK_UN)` / `close()`（且获取端要配合
+   `fstat`/`stat` inode 核验）？
+
+   <details><summary>参考提示 / 答案</summary>
+
+    - 如果 `open()` 带上 `O_TRUNC`，当已有合法守护进程正在运行时，新启动的第二个实例在调用 `flock()` 失败退出**之前**
+      ，就已经把正在运行实例的 PID 文件内容清空了，导致监控/脚本读不到 PID！正确做法是拿到 `flock(LOCK_EX | LOCK_NB)` 之后再
+      `ftruncate(fd, 0)`。
+    - 若先 `flock(LOCK_UN)` 再 `unlink()`，在解锁与删除之间的窗口内，新实例可能已创建并锁住同名文件，随后旧实例的
+      `unlink()` 会误删新实例的 PID 文件，造成双开。即使持锁先 `unlink()` 再解锁，也存在“新实例先 `open()` 旧 inode、旧实例随后
+      `unlink()`”的边界窗口，因此 `labs/lab08_daemon_perf/src/daemon.c` 还在 `flock()` 成功后对比 `fstat(fd)` 与
+      `stat(pid_file)` 的设备号/inode 号，不匹配则解锁重试。
+
+   </details>
+
 3. **异步信号安全**：为什么不能在 `SIGTERM`/`SIGHUP` 的信号处理函数里直接调用 `printf` 或 `free`？现代 Linux 服务在
    `epoll` 事件循环中如何用 `signalfd()` 彻底根除异步重入问题？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   `printf`（持有 `stdout` 缓冲锁）与 `free`（持有 glibc 堆分配器 arena 锁）都**不是异步信号安全（Async-Signal-Safe）函数**
+   。如果主线程恰好在执行 `malloc`/`printf` 持锁期间被信号异步打断，信号处理函数里再次尝试获取同一把锁，会导致
+   **同线程永久自死锁**或破坏内部链表/堆元数据。使用 `signalfd()` 时，先通过 `sigprocmask(SIG_BLOCK, ...)` 阻塞目标信号，再将
+   `signalfd` 作为普通非阻塞 `fd` 注册进 `epoll`——信号被转换为同步可读事件 `struct signalfd_siginfo`
+   ，在主循环安全上下文中读取处理，彻底消除异步重入风险。
+
+   </details>
+
 4. **微架构性能诊断**：你在 `perf stat` 中看到某计算密集型服务的 **IPC 只有 0.35**，同时 `L1-dcache-load-misses` 高达
    38%。此时盲目增加 CPU 核心数或手写汇编指令有用吗？正确的优化方向是什么？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   **没有用**，甚至可能更糟（内存带宽争抢与伪共享会加剧）。IPC 0.35 + L1d miss 38% 说明当前是典型的 **Memory-Bound /
+   缓存失效瓶颈**，CPU 流水线绝大多数周期都在空等主存或跨核一致性同步。正确方向是改善数据布局与访存模式：把链表/AoS
+   改为紧凑连续数组/SoA、对大矩阵/遍历引入缓存分块（Cache Blocking）、消除多核共享写字段的伪共享（`alignas(64)`
+   ），并配合硬件预取器按行顺序访问。
+
+   </details>
+
 5. **火焰图读图防坑**：同事看着一张 CPU 火焰图说：“你看最右边这个函数是在程序最后阶段执行的，所以它是退出慢的原因。”这句话犯了什么根本性错误？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   **误把火焰图的 X 轴当成了时间轴！** 标准 CPU 火焰图的 X 轴仅表示按函数名**字母顺序排序**聚合后的**采样占比宽度**
+   ，与程序执行的先后时间顺序毫无关系；最右边只是函数字母排在后面的热点或调用分支。要定位退出慢或特定时间窗的毛刺，需结合
+   `perf script` 时间戳、针对退出阶段的定向采样或 `bpftrace` 按时间/阶段打点观测。
+
+   </details>

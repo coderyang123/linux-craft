@@ -1,15 +1,21 @@
-# 阶段二：C 底层心智、Modern C23、ELF 二进制与构建工程化（第 3~6 周）
+# 阶段二：C 底层心智、Modern C23、ELF 二进制与构建系统（第 3~6 周）
 
 > **阶段定位**：先把“学过 C 语法但看不透内存和编译链接”的断层彻底补齐，再用 **Modern C23** 建立防错习惯，打通从 `.c` 源码到
 > ELF 可执行文件、动态链接与 Modern CMake + Sanitizers 的完整工具链，最后 **亲手从零实现**一个通过 ASan/UBSan 零错误体检的模块化基础库
 > `lab02_craft_utils`。
+>
+> **工具链提醒**：Ubuntu 24.04 默认的 `gcc` 是 GCC 13.3（仅支持 `-std=c2x`，缺少 `<stdckdint.h>`）；本阶段全部命令均需显式使用
+> **`gcc-14`**（或 Clang 19+）。
+>
+> **练习模式**：本阶段是全仓库唯一的 **TDD 留空骨架阶段**（`labs/lab02_craft_utils/src/*.c` 初始测试为红，写绿后对照
+> `solutions/lab02_craft_utils/` 复盘）。
 
 ---
 
 ## 一、开始前先看：如何学这一阶段（千万不要只看文章！）
 
-系统编程看十遍概念图，不如亲手编一次代码、撞一次报错、用工具看一眼真实内存和二进制。本阶段已重构为**“微实验观察 + TDD
-亲手写代码”**的动手闭环：
+系统编程看十遍概念图，不如亲手编一次代码、撞一次报错、用工具看一眼真实内存和二进制。本阶段已重构为 **“微实验观察 + TDD
+亲手写代码”** 的动手闭环：
 
 ```text
 [1] 带着具体问题读一节教程
@@ -31,13 +37,17 @@
 
 ## 二、本阶段完整学习路线
 
-| 顺序  | 模块                                        | 你要解决的核心问题                                                                                                                   | 配套动手材料                                                                        | 文档链接                                                                       |
-|:-----:|:--------------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------|:------------------------------------------------------------------------------------|:-------------------------------------------------------------------------------|
-| **1** | **Week 03（上）**<br>C 语言底层心智补基     | 指针步长、小端序、二级指针 `T**`、数组退化、`const` 规则、内存四区、结构体对齐、`.h`/`.c` 翻译单元与 `static`、`va_list`             | `exercises/w03a_c_bootcamp/`<br>（3 个独立可运行实验）                              | [week03a_c_fundamentals_bootcamp.md](week03a_c_fundamentals_bootcamp.md)       |
-| **2** | **Week 03（下）**<br>Modern C23 工程防错    | 为什么用 C23？如何用 `nullptr`/`static constexpr`/`[[nodiscard]]`/`ckd_add`/`typeof_unqual` 与所有权契约把运行时崩溃前置到编译期     | `exercises/w03b_modern_c23/`<br>（`c23_tour.c` 实战 + 踩雷验证）                    | [week03_modern_c23_core.md](week03_modern_c23_core.md)                         |
-| **3** | **Week 04**<br>GCC 编译链与 ELF 解剖        | 一行 `gcc` 背后发生了什么？`.o` 怎么重定位？为什么 64KB `.bss` 占磁盘 0 字节？静态库顺序坑、`.so` + `RUNPATH`、以及 GDB 实拍 PLT/GOT | `exercises/w04_elf_lab/`<br>（双文件 `calc.c` + `main.c` 全程解剖）                 | [week04_gcc_compilation_and_elf.md](week04_gcc_compilation_and_elf.md)         |
-| **4** | **Week 05**<br>Modern CMake 与 Sanitizers   | CMake 与 Ninja 的分工、`PUBLIC` vs `PRIVATE` 实测、逐行读懂 ASan 越界/UAF、LSan 泄漏、UBSan 溢出报告与 `clang-tidy-19`               | `exercises/w05_cmake_sanitizers/`<br>（CMake 实验场 + `bug_zoo.c` 四合一靶场）      | [week05_modern_cmake_and_sanitizers.md](week05_modern_cmake_and_sanitizers.md) |
-| **5** | **Week 06**<br>`lab02_craft_utils` TDD 实战 | 按 5 个 Milestone 亲手实现 `err` / `str` / `vec` / `log` / `cli`，让测试逐个从红变绿，并通过 ASan+UBSan 与排错演练                   | `labs/lab02_craft_utils/`（留空骨架）<br>`solutions/lab02_craft_utils/`（参考实现） | [week06_lab02_design_and_debug.md](week06_lab02_design_and_debug.md)           |
+| 顺序  | 模块                                                                   | 你要解决的核心问题                                                                                                                   | 配套动手材料                                                                        | 文档链接                                                                       |
+|:-----:|:-----------------------------------------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------|:------------------------------------------------------------------------------------|:-------------------------------------------------------------------------------|
+| **1** | **Week 03（上）**<br>C 语言底层心智补基<br>（建议作为独立预备周）      | 指针步长、小端序、二级指针 `T**`、数组退化、`const` 规则、内存四区、结构体对齐、`.h`/`.c` 翻译单元与 `static`、`va_list`             | `exercises/w03a_c_bootcamp/`<br>（3 个独立可运行实验）                              | [week03a_c_fundamentals_bootcamp.md](week03a_c_fundamentals_bootcamp.md)       |
+| **2** | **Week 03（下）**<br>Modern C23 工程防错<br>（对应 `w03b_modern_c23`） | 为什么用 C23？如何用 `nullptr`/`static constexpr`/`[[nodiscard]]`/`ckd_add`/`typeof_unqual` 与所有权契约把运行时崩溃前置到编译期     | `exercises/w03b_modern_c23/`<br>（`c23_tour.c` 实战 + 踩雷验证）                    | [week03_modern_c23_core.md](week03_modern_c23_core.md)                         |
+| **3** | **Week 04**<br>GCC 编译链与 ELF 解剖                                   | 一行 `gcc` 背后发生了什么？`.o` 怎么重定位？为什么 64KB `.bss` 占磁盘 0 字节？静态库顺序坑、`.so` + `RUNPATH`、以及 GDB 实拍 PLT/GOT | `exercises/w04_elf_lab/`<br>（双文件 `calc.c` + `main.c` 全程解剖）                 | [week04_gcc_compilation_and_elf.md](week04_gcc_compilation_and_elf.md)         |
+| **4** | **Week 05**<br>Modern CMake 与 Sanitizers                              | CMake 与 Ninja 的分工、`PUBLIC` vs `PRIVATE` 实测、逐行读懂 ASan 越界/UAF、LSan 泄漏、UBSan 溢出报告与 `clang-tidy-19`               | `exercises/w05_cmake_sanitizers/`<br>（CMake 实验场 + `bug_zoo.c` 四合一靶场）      | [week05_modern_cmake_and_sanitizers.md](week05_modern_cmake_and_sanitizers.md) |
+| **5** | **Week 06**<br>`lab02_craft_utils` TDD 实战                            | 按 5 个 Milestone 亲手实现 `err` / `str` / `vec` / `log` / `cli`，让测试逐个从红变绿，并通过 ASan+UBSan 与排错演练                   | `labs/lab02_craft_utils/`（留空骨架）<br>`solutions/lab02_craft_utils/`（参考实现） | [week06_lab02_design_and_debug.md](week06_lab02_design_and_debug.md)           |
+
+> **文件与目录命名说明**：`week03a_c_fundamentals_bootcamp.md`（对应 `exercises/w03a_c_bootcamp/`）建议作为进入 C23 前的
+> **独立预备周**学习；`week03_modern_c23_core.md`（即第 03 周·下）保留原文件名以保持外部链接稳定，其对应实验目录对称命名为
+> `exercises/w03b_modern_c23/`。
 
 ---
 
@@ -68,8 +78,8 @@ solutions/lab02_craft_utils/            # 【标准参考实现】完成 Milesto
 ### 1. 日常开发（默认构建你的 `labs/lab02_craft_utils` 练习代码）
 
 ```bash
-# 首次配置常规 Debug 构建（建议始终在仓库根目录执行）
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+# 首次配置常规 Debug 构建（建议始终在仓库根目录执行；也可用 cmake --preset starter-debug）
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14
 
 # 编译 lab02 静态库与测试程序
 cmake --build build --target test_craft_utils -j
@@ -88,7 +98,7 @@ ctest --test-dir build -R lab02_craft_utils_test --output-on-failure -V
 ### 2. 开启 ASan + UBSan 严格内存体检（强烈建议每个 Milestone 都跑一遍）
 
 ```bash
-cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCRAFT_ENABLE_ASAN=ON
+cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14 -DCRAFT_ENABLE_ASAN=ON
 cmake --build build-asan --target test_craft_utils -j
 ctest --test-dir build-asan -R lab02_m2_str --output-on-failure -V
 ```
@@ -96,7 +106,7 @@ ctest --test-dir build-asan -R lab02_m2_str --output-on-failure -V
 ### 3. 构建并验证官方参考实现（复盘或排查环境问题时使用）
 
 ```bash
-cmake -B build-sol -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCRAFT_USE_SOLUTIONS=ON -DCRAFT_ENABLE_ASAN=ON
+cmake -B build-sol -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14 -DCRAFT_USE_SOLUTIONS=ON -DCRAFT_ENABLE_ASAN=ON
 cmake --build build-sol --target test_craft_utils -j
 ctest --test-dir build-sol -R lab02_ --output-on-failure -V
 ```

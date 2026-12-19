@@ -32,7 +32,7 @@ int main()
     *heap_var = 200;
 
     puts("=== 1. 亲眼观察 Linux 进程虚拟地址空间分布（从低地址到高地址） ===");
-    printf("代码段 .text   (&main)       : %p\n", (void*)(uintptr_t) & main);
+    printf("代码段 .text   (&main)       : %p\n", (void*)(uintptr_t)&main);
     printf("只读段 .rodata (G_LIT)       : %p\n", (const void*)G_LIT);
     printf("数据段 .data   (&g_init_var) : %p\n", (void*)&g_init_var);
     printf("零值段 .bss    (&g_zero_var) : %p\n", (void*)&g_zero_var);

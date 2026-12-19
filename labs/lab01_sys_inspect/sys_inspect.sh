@@ -13,28 +13,79 @@
 # -o pipefail: 管道中只要有任何子命令失败，整个管道即视为失败
 set -euo pipefail
 
-# 2. 终端彩色输出定义
-readonly COLOR_RESET="\033[0m"
-readonly COLOR_RED="\033[31m"
-readonly COLOR_GREEN="\033[32m"
-readonly COLOR_YELLOW="\033[33m"
-readonly COLOR_BLUE="\033[34m"
-readonly COLOR_CYAN="\033[36m"
-readonly COLOR_BOLD="\033[1m"
+# 2. 终端彩色输出定义（仅在 stdout 为交互式终端时启用 ANSI 颜色）
+if [[ -t 1 ]]; then
+    readonly COLOR_RESET="\033[0m"
+    readonly COLOR_RED="\033[31m"
+    readonly COLOR_GREEN="\033[32m"
+    readonly COLOR_YELLOW="\033[33m"
+    readonly COLOR_BLUE="\033[34m"
+    readonly COLOR_CYAN="\033[36m"
+    readonly COLOR_BOLD="\033[1m"
+else
+    readonly COLOR_RESET=""
+    readonly COLOR_RED=""
+    readonly COLOR_GREEN=""
+    readonly COLOR_YELLOW=""
+    readonly COLOR_BLUE=""
+    readonly COLOR_CYAN=""
+    readonly COLOR_BOLD=""
+fi
 
 # 3. 报告输出路径与全局配置
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly REPORT_TIMESTAMP="$(date +'%Y%m%d_%H%M%S')"
-readonly REPORT_FILE="${SCRIPT_DIR}/report_${REPORT_TIMESTAMP}.md"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+REPORT_TIMESTAMP="$(date +'%Y%m%d_%H%M%S')"
+readonly REPORT_TIMESTAMP
+REPORT_FILE="${SCRIPT_DIR}/report_${REPORT_TIMESTAMP}.md"
+REPORT_CREATED=0
 
 # 4. 资源清理陷阱 (Trap)
 cleanup() {
     local exit_code=$?
     if [[ ${exit_code} -ne 0 ]]; then
+        if [[ ${REPORT_CREATED} -eq 1 && -f "${REPORT_FILE}" ]]; then
+            rm -f "${REPORT_FILE}"
+        fi
         echo -e "\n${COLOR_RED}[ERROR] 脚本异常中断退出，退出码: ${exit_code}${COLOR_RESET}" >&2
     fi
 }
 trap cleanup EXIT
+
+usage() {
+    cat <<EOF
+用法: $(basename "$0") [选项]
+
+选项:
+  -o, --output <path>  指定 Markdown 报告输出路径（默认: ${SCRIPT_DIR}/report_<timestamp>.md）
+  -h, --help           显示此帮助信息
+EOF
+}
+
+parse_args() {
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -o|--output)
+                if [[ $# -lt 2 || -z "$2" ]]; then
+                    echo "[ERROR] 选项 $1 需要一个非空的输出文件路径" >&2
+                    usage >&2
+                    exit 2
+                fi
+                REPORT_FILE="$2"
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *)
+                echo "[ERROR] 未知选项: $1" >&2
+                usage >&2
+                exit 2
+                ;;
+        esac
+    done
+}
 
 # 5. 辅助打印函数
 log_info() {
@@ -49,10 +100,25 @@ log_header() {
 collect_system_info() {
     log_header "系统与内核基础信息"
 
-    local hostname kernel_release os_name uptime_str
+    local hostname kernel_release os_name="" uptime_str
     hostname="$(hostname)"
     kernel_release="$(uname -r)"
-    os_name="$(grep -oP '(?<=PRETTY_NAME=")[^"]*' /etc/os-release || uname -s)"
+    if [[ -r /etc/os-release ]]; then
+        os_name="$(awk -v sq="'" '
+            /^PRETTY_NAME=/ {
+                v = substr($0, 13)
+                n = length(v)
+                if (n >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, n, 1) == "\"") || (substr(v, 1, 1) == sq && substr(v, n, 1) == sq))) {
+                    v = substr(v, 2, n - 2)
+                }
+                print v
+                exit
+            }
+        ' /etc/os-release)"
+    fi
+    if [[ -z "${os_name}" ]]; then
+        os_name="$(uname -s)"
+    fi
     uptime_str="$(uptime -p 2>/dev/null || uptime)"
 
     echo -e "主机名      : ${COLOR_YELLOW}${hostname}${COLOR_RESET}"
@@ -78,8 +144,8 @@ collect_cpu_info() {
     log_header "CPU 架构与负载分析"
 
     local cpu_model cpu_cores cpu_arch load_1 load_5 load_15
-    cpu_model="$(grep -m 1 "model name" /proc/cpuinfo | cut -d: -f2 | sed 's/^[ \t]*//')"
-    cpu_cores="$(grep -c "^processor" /proc/cpuinfo)"
+    cpu_model="$(grep -m 1 "model name" /proc/cpuinfo | cut -d: -f2- | sed 's/^[ \t]*//' || true)"
+    cpu_cores="$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo || echo 0)"
     cpu_arch="$(uname -m)"
 
     # 读取 /proc/loadavg 获取 1m, 5m, 15m 负载
@@ -91,8 +157,10 @@ collect_cpu_info() {
     echo -e "平均负载    : 1m=${COLOR_YELLOW}${load_1}${COLOR_RESET}, 5m=${COLOR_YELLOW}${load_5}${COLOR_RESET}, 15m=${COLOR_YELLOW}${load_15}${COLOR_RESET}"
 
     # 判断当前负载健康度 (以 15 分钟负载与核心数比值为基准)
-    local load_ratio
-    load_ratio=$(awk -v l="${load_15}" -v c="${cpu_cores}" 'BEGIN { printf "%.2f", l / c }')
+    local load_ratio="N/A"
+    if [[ "${cpu_cores}" =~ ^[0-9]+$ ]] && (( cpu_cores > 0 )); then
+        load_ratio="$(awk -v l="${load_15}" -v c="${cpu_cores}" 'BEGIN { printf "%.2f", l / c }')"
+    fi
     echo -e "负载压力比  : ${COLOR_YELLOW}${load_ratio}${COLOR_RESET} (负载/核心数)"
 
     cat >> "${REPORT_FILE}" <<EOF
@@ -112,18 +180,24 @@ EOF
 collect_memory_info() {
     log_header "内存与交换分区状态"
 
-    local mem_total_kb mem_free_kb mem_avail_kb swap_total_kb swap_free_kb
-    mem_total_kb=$(grep "MemTotal:" /proc/meminfo | awk '{print $2}')
-    mem_free_kb=$(grep "MemFree:" /proc/meminfo | awk '{print $2}')
-    mem_avail_kb=$(grep "MemAvailable:" /proc/meminfo | awk '{print $2}')
-    swap_total_kb=$(grep "SwapTotal:" /proc/meminfo | awk '{print $2}')
-    swap_free_kb=$(grep "SwapFree:" /proc/meminfo | awk '{print $2}')
+    local mem_total_kb mem_avail_kb swap_total_kb swap_free_kb
+    mem_total_kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo)"
+    mem_avail_kb="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)"
+    swap_total_kb="$(awk '/^SwapTotal:/ { print $2; exit }' /proc/meminfo)"
+    swap_free_kb="$(awk '/^SwapFree:/ { print $2; exit }' /proc/meminfo)"
+
+    mem_total_kb="${mem_total_kb:-0}"
+    mem_avail_kb="${mem_avail_kb:-0}"
+    swap_total_kb="${swap_total_kb:-0}"
+    swap_free_kb="${swap_free_kb:-0}"
 
     # 计算 MB 与使用百分比
-    local mem_total_mb mem_avail_mb mem_used_percent
+    local mem_total_mb mem_avail_mb mem_used_percent="0.0"
     mem_total_mb=$(( mem_total_kb / 1024 ))
     mem_avail_mb=$(( mem_avail_kb / 1024 ))
-    mem_used_percent=$(awk -v t="${mem_total_kb}" -v a="${mem_avail_kb}" 'BEGIN { printf "%.1f", (t - a) * 100 / t }')
+    if (( mem_total_kb > 0 )); then
+        mem_used_percent="$(awk -v t="${mem_total_kb}" -v a="${mem_avail_kb}" 'BEGIN { printf "%.1f", (t - a) * 100 / t }')"
+    fi
 
     local swap_total_mb swap_used_mb
     swap_total_mb=$(( swap_total_kb / 1024 ))
@@ -150,21 +224,25 @@ EOF
 collect_disk_info() {
     log_header "磁盘存储与 Inode 节点检测"
 
+    local df_h_out df_i_out
+    df_h_out="$(df -Ph /)"
+    df_i_out="$(df -Pi /)"
+
     echo -e "${COLOR_YELLOW}[根目录 / 分区容量]${COLOR_RESET}"
-    df -h / | awk 'NR==1{printf "%-18s %-10s %-10s %-10s %s\n", $1,$2,$3,$4,$5} NR==2{printf "%-18s %-10s %-10s %-10s %s\n", $1,$2,$3,$4,$5}'
+    awk 'NR==1 || NR==2 { printf "%-18s %-10s %-10s %-10s %s\n", $1, $2, $3, $4, $5 }' <<< "${df_h_out}"
 
     echo -e "\n${COLOR_YELLOW}[根目录 / Inode 节点消耗]${COLOR_RESET}"
-    df -i / | awk 'NR==1{printf "%-18s %-10s %-10s %-10s %s\n", $1,$2,$3,$4,$5} NR==2{printf "%-18s %-10s %-10s %-10s %s\n", $1,$2,$3,$4,$5}'
+    awk 'NR==1 || NR==2 { printf "%-18s %-10s %-10s %-10s %s\n", $1, $2, $3, $4, $5 }' <<< "${df_i_out}"
 
     cat >> "${REPORT_FILE}" <<EOF
 ## 3. 磁盘与 Inode 状态
 \`\`\`text
-$(df -h /)
+${df_h_out}
 \`\`\`
 
 Inode 节点分布:
 \`\`\`text
-$(df -i /)
+${df_i_out}
 \`\`\`
 
 EOF
@@ -174,22 +252,28 @@ EOF
 collect_top_processes() {
     log_header "CPU 与 内存占用 Top 5 进程列表"
 
+    local ps_cpu_all ps_mem_all ps_cpu_top ps_mem_top
+    ps_cpu_all="$(ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu)"
+    ps_mem_all="$(ps -eo pid,user,%mem,%cpu,comm --sort=-%mem)"
+    ps_cpu_top="$(awk 'NR <= 6' <<< "${ps_cpu_all}")"
+    ps_mem_top="$(awk 'NR <= 6' <<< "${ps_mem_all}")"
+
     echo -e "${COLOR_YELLOW}[CPU 占用 Top 5]${COLOR_RESET}"
-    ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu | head -n 6
+    printf '%s\n' "${ps_cpu_top}"
 
     echo -e "\n${COLOR_YELLOW}[物理内存 占用 Top 5]${COLOR_RESET}"
-    ps -eo pid,user,%mem,%cpu,comm --sort=-%mem | head -n 6
+    printf '%s\n' "${ps_mem_top}"
 
     cat >> "${REPORT_FILE}" <<EOF
 ## 4. 关键活跃进程 Top 5
 ### CPU 占用排名
 \`\`\`text
-$(ps -eo pid,user,%cpu,%mem,comm --sort=-%cpu | head -n 6)
+${ps_cpu_top}
 \`\`\`
 
 ### 内存占用排名
 \`\`\`text
-$(ps -eo pid,user,%mem,%cpu,comm --sort=-%mem | head -n 6)
+${ps_mem_top}
 \`\`\`
 
 EOF
@@ -197,13 +281,18 @@ EOF
 
 # 11. 主执行流程
 main() {
+    parse_args "$@"
+
     echo -e "${COLOR_BOLD}${COLOR_BLUE}====================================================${COLOR_RESET}"
     echo -e "${COLOR_BOLD}${COLOR_BLUE}    Linux-Craft 自动化系统资源诊断巡检器 (v1.0)       ${COLOR_RESET}"
     echo -e "${COLOR_BOLD}${COLOR_BLUE}====================================================${COLOR_RESET}"
 
     # 初始化清空或创建报告文件
-    mkdir -p "${SCRIPT_DIR}"
+    local report_dir
+    report_dir="$(dirname "${REPORT_FILE}")"
+    mkdir -p "${report_dir}"
     : > "${REPORT_FILE}"
+    REPORT_CREATED=1
 
     collect_system_info
     collect_cpu_info

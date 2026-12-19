@@ -24,6 +24,10 @@ static constexpr long SHM_RETRY_SLEEP_NS = 1'000'000L; // 1 ms
     {
         return false;
     }
+    if (strcmp(name, "/.") == 0 || strcmp(name, "/..") == 0)
+    {
+        return false;
+    }
     if (strchr(name + 1, '/') != nullptr)
     {
         return false;
@@ -93,9 +97,15 @@ static void sleep_briefly()
     hdr->version = SHM_RING_VERSION;
     hdr->capacity = SHM_RING_CAPACITY;
     hdr->slot_size = (uint32_t)sizeof(shm_log_slot_t);
+    hdr->header_size = (uint32_t)sizeof(shm_ring_header_t);
+    hdr->msg_max = (uint32_t)SHM_LOG_MSG_MAX;
     hdr->header_reserved = 0U;
 
-    atomic_init(&hdr->ready, 0U);
+    /*
+     * Rely on POSIX ftruncate() zero-filling newly allocated pages so ready
+     * starts at 0U without a non-atomic atomic_init() that would formally race
+     * with a concurrent shm_ring_open() polling ready with memory_order_acquire.
+     */
     atomic_init(&hdr->enqueue_pos, 0U);
     atomic_init(&hdr->dequeue_pos, 0U);
     atomic_init(&hdr->dropped_count, 0U);
@@ -158,6 +168,13 @@ static void sleep_briefly()
             errno = saved;
             return nullptr;
         }
+        if (!S_ISREG(st.st_mode))
+        {
+            close(fd);
+            free(ring);
+            errno = EINVAL;
+            return nullptr;
+        }
         if (st.st_size >= (off_t)map_size)
         {
             size_ok = true;
@@ -203,11 +220,14 @@ static void sleep_briefly()
         sleep_briefly();
     }
 
+    // SHM_RING_MAGIC is non-palindromic under byte-swap, so it also checks endianness.
     if (!is_ready ||
         hdr->magic != SHM_RING_MAGIC ||
         hdr->version != SHM_RING_VERSION ||
         hdr->capacity != SHM_RING_CAPACITY ||
-        hdr->slot_size != (uint32_t)sizeof(shm_log_slot_t))
+        hdr->slot_size != (uint32_t)sizeof(shm_log_slot_t) ||
+        hdr->header_size != (uint32_t)sizeof(shm_ring_header_t) ||
+        hdr->msg_max != (uint32_t)SHM_LOG_MSG_MAX)
     {
         munmap(mapped, map_size);
         free(ring);
@@ -258,8 +278,9 @@ void shm_ring_close(shm_ring_t* ring, bool unlink_shm)
     {
         auto slot = &hdr->slots[pos & SHM_RING_MASK];
         auto seq = atomic_load_explicit(&slot->sequence, memory_order_acquire);
+        int64_t diff = (int64_t)(seq - pos);
 
-        if (seq == pos)
+        if (diff == 0)
         {
             if (atomic_compare_exchange_weak_explicit(
                 &hdr->enqueue_pos, &pos, pos + 1U,
@@ -286,7 +307,7 @@ void shm_ring_close(shm_ring_t* ring, bool unlink_shm)
                 return true;
             }
         }
-        else if (seq < pos)
+        else if (diff < 0)
         {
             atomic_fetch_add_explicit(&hdr->dropped_count, 1U, memory_order_relaxed);
             return false;
@@ -354,5 +375,6 @@ void shm_ring_close(shm_ring_t* ring, bool unlink_shm)
     }
     auto enq = atomic_load_explicit(&ring->header->enqueue_pos, memory_order_acquire);
     auto deq = atomic_load_explicit(&ring->header->dequeue_pos, memory_order_acquire);
-    return (enq >= deq) ? (enq - deq) : 0U;
+    int64_t diff = (int64_t)(enq - deq);
+    return (diff > 0) ? (uint64_t)diff : 0U;
 }

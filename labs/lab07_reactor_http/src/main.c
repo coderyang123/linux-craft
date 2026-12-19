@@ -7,15 +7,22 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static http_server_t* volatile g_active_server = nullptr;
+static_assert(ATOMIC_POINTER_LOCK_FREE == 2);
+
+static volatile sig_atomic_t g_stop_requested = 0;
+static _Atomic(http_server_t*) g_active_server =
+nullptr;
 
 static void on_shutdown_signal(int)
 {
-    auto srv = g_active_server;
+    g_stop_requested = 1;
+    // Safe in signal context: http_server_stop() -> el_stop() performs only a lock-free atomic store.
+    auto srv = atomic_load_explicit(&g_active_server, memory_order_acquire);
     if (srv != nullptr)
     {
         http_server_stop(srv);
@@ -25,8 +32,9 @@ static void on_shutdown_signal(int)
 static void print_usage(const char* prog)
 {
     fprintf(stderr,
-            "Usage: %s [--port <1-65535>] [--root <doc_root>] [--timeout <seconds>]\n"
+            "Usage: %s [--bind <ipv4>] [--port <1-65535>] [--root <doc_root>] [--timeout <seconds>]\n"
             "Options:\n"
+            "  -b, --bind <ipv4>       IPv4 listen address (default: 0.0.0.0)\n"
             "  -p, --port <port>       TCP listen port (default: %u)\n"
             "  -r, --root <dir>        Static document root directory (optional)\n"
             "  -t, --timeout <sec>     Idle connection timeout in seconds (default: %u)\n"
@@ -39,7 +47,7 @@ static void print_usage(const char* prog)
                                           unsigned long max_val,
                                           unsigned long* out)
 {
-    if (arg == nullptr || arg[0] == '\0' || arg[0] == '-')
+    if (arg == nullptr || arg[0] < '0' || arg[0] > '9')
     {
         return false;
     }
@@ -74,12 +82,22 @@ static void print_usage(const char* prog)
     {
         return false;
     }
+
+    // Ignore SIGPIPE here (rather than in the library) so sendfile() yields EPIPE on closed peers.
+    struct sigaction ign = {};
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    if (sigaction(SIGPIPE, &ign, nullptr) < 0)
+    {
+        return false;
+    }
     return true;
 }
 
 int main(int argc, char* argv[])
 {
     http_server_config_t cfg = {};
+    cfg.bind_addr = nullptr;
     cfg.port = HTTP_DEFAULT_PORT;
     cfg.doc_root = nullptr;
     cfg.idle_timeout_sec = HTTP_DEFAULT_TIMEOUT_SEC;
@@ -90,6 +108,11 @@ int main(int argc, char* argv[])
         {
             print_usage(argv[0]);
             return EXIT_SUCCESS;
+        }
+        if ((strcmp(argv[i], "--bind") == 0 || strcmp(argv[i], "-b") == 0) && i + 1 < argc)
+        {
+            cfg.bind_addr = argv[++i];
+            continue;
         }
         if ((strcmp(argv[i], "--port") == 0 || strcmp(argv[i], "-p") == 0) && i + 1 < argc)
         {
@@ -131,16 +154,17 @@ int main(int argc, char* argv[])
         return EXIT_FAILURE;
     }
 
-    g_active_server = srv;
+    atomic_store_explicit(&g_active_server, srv, memory_order_release);
     if (!install_signal_handlers())
     {
         fprintf(stderr, "Failed to install signal handlers: %s\n", strerror(errno));
-        g_active_server = nullptr;
+        atomic_store_explicit(&g_active_server, nullptr, memory_order_release);
         http_server_destroy(srv);
         return EXIT_FAILURE;
     }
 
-    printf("[craft-reactor] listening on 0.0.0.0:%u (idle timeout: %us, doc_root: %s)\n",
+    printf("[craft-reactor] listening on %s:%u (idle timeout: %us, doc_root: %s)\n",
+           (cfg.bind_addr != nullptr && cfg.bind_addr[0] != '\0') ? cfg.bind_addr : "0.0.0.0",
            (unsigned)http_server_port(srv),
            (unsigned)cfg.idle_timeout_sec,
            (cfg.doc_root != nullptr) ? cfg.doc_root : "<disabled>");
@@ -148,9 +172,9 @@ int main(int argc, char* argv[])
            (cfg.doc_root != nullptr) ? ", GET <static files>" : "");
     fflush(stdout);
 
-    auto rc = http_server_run(srv);
+    auto rc = g_stop_requested ? 0 : http_server_run(srv);
 
-    g_active_server = nullptr;
+    atomic_store_explicit(&g_active_server, nullptr, memory_order_release);
     auto stats = http_server_get_stats(srv);
     printf("\n[craft-reactor] shutting down cleanly | total_conns=%" PRIu64
            " total_requests=%" PRIu64 " bytes_sent=%" PRIu64

@@ -1,9 +1,10 @@
 # 阶段八（第 29~30 周）：高级 Linux 调试、守护进程化与性能调优
 
-> **阶段定位**：从“代码能跑”迈向“生产级可观测、可诊断、极致性能”的系统工程收官训练，为阶段九终极项目 `craft-kv`
-> 筑牢工程化运维与性能底座。  
-> **语言与环境基准**：Pure ISO C23 (`-std=c23 -Wall -Wextra -pedantic`) · Ubuntu 24.04 LTS (glibc 2.39) · GCC 13/14 /
-> Clang 19+ · GDB · `perf` · `strace` · `bpftrace`
+> **阶段定位**：从“代码能跑”迈向“可观测、可诊断、高性能”的系统工程收官训练，为阶段九 `craft-kv`
+> 筑牢工程化运维与性能底座（注：本阶段实验为完整参考实现导读 + 故障演练 + 扩展挑战，并非空框架 TDD 起步工程）。  
+> **语言与环境基准**：Pure ISO C23 (`-std=c23 -Wall -Wextra -pedantic`) · Ubuntu 24.04 LTS (glibc 2.39) · **GCC 14+** /
+> Clang 19+ · GDB · `perf` · `strace` · `bpftrace`（Ubuntu 24.04 默认 `gcc` 13.3 仅支持 `-std=c2x` 且缺少 `<stdckdint.h>`
+> ，请使用 `gcc-14`）。
 
 ---
 
@@ -44,7 +45,7 @@
 | **第 30 周理论** | [week30_perf_flamegraph_and_ebpf.md](week30_perf_flamegraph_and_ebpf.md)                                                   | USE/RED 方法论、`strace`/`ltrace`、硬件 PMU (`perf stat`)、CPU 火焰图生成与读图指南、eBPF & `bpftrace` 实战、JVM vs Linux Native 对照 |
 | **实验工程**     | [../../labs/lab08_daemon_perf/CMakeLists.txt](../../labs/lab08_daemon_perf/CMakeLists.txt)                                 | `craft_daemon` 库、`craft_daemon_demo`、`perf_arena`（`-fno-omit-frame-pointer`）、`test_daemon`                                      |
 | **性能剖析脚本** | [../../labs/lab08_daemon_perf/scripts/run_perf_profile.sh](../../labs/lab08_daemon_perf/scripts/run_perf_profile.sh)       | 一键运行 Naive vs Optimized 对比，自动探测 `perf` / `strace` 并采集性能数据                                                           |
-| **调优报告模板** | [../../labs/lab08_daemon_perf/perf_tuning_report_template.md](../../labs/lab08_daemon_perf/perf_tuning_report_template.md) | 工业级性能调优报告模板（基线、PMU、火焰图、Diff、回归对比）                                                                           |
+| **调优报告模板** | [../../labs/lab08_daemon_perf/perf_tuning_report_template.md](../../labs/lab08_daemon_perf/perf_tuning_report_template.md) | 性能调优报告模板（基线、PMU、火焰图、Diff、回归对比）                                                                                 |
 | **实战排错演练** | [../../labs/lab08_daemon_perf/debug_exercise.md](../../labs/lab08_daemon_perf/debug_exercise.md)                           | Core Dump 排错、缓存行伪共享 >5x 加速验证、`strace -c` 系统调用爆炸观测                                                               |
 
 ---
@@ -95,4 +96,4 @@ ctest --test-dir build -R lab08_daemon_test --output-on-failure
 ---
 
 **上一阶段**：[阶段七：高性能 Linux 网络编程、epoll 与 Reactor HTTP/1.1 服务器](../stage07_network/README.md) ·
-**下一阶段**：[阶段九：终极实战 —— 分布式内存数据库引擎 `craft-kv`](../stage09_craft_kv/README.md)
+**下一阶段**：[阶段九：综合实战 —— 单节点 RESP2 内存数据库 `craft-kv`](../stage09_craft_kv/README.md)

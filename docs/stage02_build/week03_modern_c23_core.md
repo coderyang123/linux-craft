@@ -1,8 +1,11 @@
 # 阶段二（第三周·下）：Modern C23 核心语言与工程防错
 
-> **先修前提**：请先完成 [第 03 周（上）：C 语言底层心智补基](week03a_c_fundamentals_bootcamp.md)。
-> **本节定位**：全篇严格以 **ISO C23 (`-std=c23 -Wall -Wextra -pedantic`)** 为唯一标准，直接掌握现代 C
+> **先修前提**：请先完成 [第 03 周（上）：C 语言底层心智补基](week03a_c_fundamentals_bootcamp.md)（建议作为独立预备周）。
+> **本节定位**：全篇严格以 **ISO C23 (`-std=c23 -Wall -Wextra -pedantic`)** 为唯一标准（对应实验目录
+> `exercises/w03b_modern_c23/`，与 `w03a` 对称命名），直接掌握现代 C
 > 的类型系统、编译期常量、属性契约、安全溢出算术、泛型宏与内存布局工具，把原本运行时才会爆发的内存与类型错误尽量拦在编译阶段。
+> **工具链提示**：Ubuntu 24.04 默认 `gcc` 为 13.3，仅支持 `-std=c2x` 且缺少 `<stdckdint.h>`；请务必使用 **`gcc-14`**（或
+> Clang 19+）。
 
 ---
 
@@ -12,7 +15,7 @@
 中。先在仓库根目录直接编译运行：
 
 ```bash
-gcc -std=c23 -Wall -Wextra -pedantic -Werror -g \
+gcc-14 -std=c23 -Wall -Wextra -pedantic -Werror -g \
     labs/lab02_craft_utils/exercises/w03b_modern_c23/c23_tour.c \
     -o /tmp/w03b_tour && /tmp/w03b_tour
 ```
@@ -71,8 +74,8 @@ uint64_t counter = {};       /* counter = 0 */
 
 ### 2.3 定宽枚举 `enum Name : uint8_t` 与编译期断言 `static_assert`
 
-编写错误码、状态机或协议字段时，直接为 `enum` 显式指定底层定宽整数类型（`#include <stdint.h>`），配合单参数 **
-`static_assert(expr);`** 在编译期零成本锁死结构体和枚举的 ABI 大小：
+编写错误码、状态机或协议字段时，直接为 `enum` 显式指定底层定宽整数类型（`#include <stdint.h>`），配合单参数
+**`static_assert(expr);`** 在编译期零成本锁死结构体和枚举的 ABI 大小：
 
 ```c
 enum CraftErr : uint8_t {
@@ -154,10 +157,15 @@ static void demo_buf() {
 
 ### 3.2 Const-Preserving 标准库查找函数
 
-在 Modern C23 与 glibc 2.39 中，`strchr`、`strrchr`、`strstr`、`memchr` 等查找函数会自动保持输入指针的 `const` 限定：
+在 C23 标准（**WG14 N3020**）与 **glibc 2.43+** 中，`strchr`、`strrchr`、`strstr`、`memchr` 等查找函数会自动保持输入指针的
+`const` 限定：
 
 - 传入 **`const char *`** -> 返回 **`const char *`**（试图修改返回值指向的内容会直接编译报错，防止误写只读内存）；
 - 传入 **`char *`** -> 返回 **`char *`**。
+
+> **环境差异说明**：const-preserving `strchr` 是 **C 标准库（glibc 2.43+）** 的头文件特性，而非 `gcc-14` 编译器本身的功能。在
+> **Ubuntu 24.04 自带的 glibc 2.39** 上，`strchr(kv, '=')` 仍返回 `char *`，因此下文 `*eq = ':'` 的破坏测试在 glibc 2.39
+> 下仍能编译通过（运行时会写入 `.rodata` 触发段错误）；需在 **glibc 2.43+** 环境（如 Ubuntu 26.04+ 或新版本工具链）中才能观察到编译期拦截。
 
 ```c
 const char *kv = "port=8080";
@@ -196,7 +204,7 @@ auto eq = strchr(kv, '=');   /* const char * */
     craft_vec_push_sized((vec_ptr), (typeof_unqual(val)[1]){ (val) }, sizeof(val))
 ```
 
-拆解这里最精妙的一步： **为什么是单元素数组复合字面量 `(typeof_unqual(val)[1]){ (val) }`，而不是
+拆解这里最精妙的一步：**为什么是单元素数组复合字面量 `(typeof_unqual(val)[1]){ (val) }`，而不是
 `&(typeof_unqual(val)){ (val) }`？**
 
 - 当 `val` 是结构体变量（如 `const point_t pt`）时，`(point_t){ pt }` 会被解析为“用整个结构体去初始化第 1 个成员 `x`
@@ -221,12 +229,18 @@ static constexpr size_t CACHE_LINE_SIZE = 64;
 
 struct AlignedCounter {
     alignas(CACHE_LINE_SIZE) uint64_t hits;
-    uint64_t misses;
+    alignas(CACHE_LINE_SIZE) uint64_t misses;
 };
 
 static_assert(alignof(struct AlignedCounter) == 64);
-static_assert(sizeof(struct AlignedCounter) == 64);
+static_assert(sizeof(struct AlignedCounter) == 128);
 ```
+
+> **为什么 `hits` 和 `misses` 两个字段都必须写 `alignas(CACHE_LINE_SIZE)`？**
+> 若只在第一个成员 `hits` 上写 `alignas(64)`，紧随其后的 `misses` 会落在偏移 `8` 处，两个字段依然挤在**同一条 64
+> 字节缓存行**里，多核并发更新时仍会产生伪共享（`sizeof` 只有 `64`）！在 `misses` 上也加上 `alignas(64)` 后，编译器会在 `hits`
+> 后填充 56 字节，使 `misses` 起始偏移为 `64`、`sizeof` 为 `128`，真正做到各自独占缓存行。（注：仓库微实验
+> `exercises/w03b_modern_c23/c23_tour.c` 中目前仅对齐了 `hits` 并打印 `sizeof=64`，可对比体会两者的本质区别。）
 
 ### 5.2 柔性数组成员（Flexible Array Member, FAM）
 
@@ -256,7 +270,7 @@ auto p = (packet_t *)malloc(sizeof(packet_t) + n + 1);
 想写出 ASan 0 泄漏、0 悬垂指针的 C23 系统代码，设计每个 API 时必须明确三件事：
 
 1. **Owned（拥有权）**：调用 `*_init` / `*_create` 后，调用方全权负责在所有退出路径成对调用 `*_free`。
-2. **Borrowed（借用视图）**：如 `craft_str_cstr(&s)` 返回的 `const char *` 只是借用内部缓冲区， **绝不能 `free()`**
+2. **Borrowed（借用视图）**：如 `craft_str_cstr(&s)` 返回的 `const char *` 只是借用内部缓冲区，**绝不能 `free()`**
    ，且容器一旦扩容或释放，该指针立即失效。
 3. **幂等析构与安全扩容**：`*_free` 释放堆指针后立即将结构体清零（`*s = (craft_str_t){};`），重复调用安全；扩容绝不写
    `p = realloc(p, n)`，也绝不调用 `realloc(ptr, 0)`（C23 下为 UB）。
@@ -272,11 +286,24 @@ cp labs/lab02_craft_utils/exercises/w03b_modern_c23/c23_tour.c /tmp/c23_play.c
 ```
 
 1. **验证 `[[nodiscard]]`**：在 `main()` 中加一行不接收返回值的 `safe_add_i32(1, 2, &sum);`，用
-   `-std=c23 -Wall -Wextra -pedantic` 编译，观察 GCC 的 `nodiscard` 告警。
-2. **验证 const-preserving `strchr`**：在 `auto eq = strchr(kv, '=');` 下方加一行 `*eq = ':';`，重新编译，看 GCC
-   直接拦截对只读内存的非法写入。
-3. **验证 `static_assert` 布局锁死**：往 `struct AlignedCounter` 里多塞 8 个 `uint64_t` 使其超过 64 字节，编译观察
-   `static_assert(sizeof(struct AlignedCounter) == 64);` 瞬间报错。
+   `gcc-14 -std=c23 -Wall -Wextra -pedantic` 编译，观察 GCC 的 `nodiscard` 告警。
+2. **验证 const-preserving `strchr`（需 glibc 2.43+）**：在 `auto eq = strchr(kv, '=');` 下方加一行 `*eq = ':';` 重新编译。在
+   **glibc 2.43+** 上编译器会直接拦截对 `const char *` 的非法写入；若在 Ubuntu 24.04（**glibc 2.39**）上编译，因 WG14 N3020
+   尚未进入 2.39 头文件，`strchr` 仍返回 `char *`，代码可编译通过，但运行会尝试修改 `.rodata` 字面量而触发 `SIGSEGV`。
+3. **验证 `static_assert` 布局锁死**：往 `struct AlignedCounter` 里多塞 8 个 `uint64_t` 使其超过 `c23_tour.c` 当前断言的
+   64 字节（或按本节修正版超过 128 字节），编译观察 `static_assert` 瞬间报错。
+
+<details>
+<summary>参考提示 / 答案</summary>
+
+1. **`[[nodiscard]]`**：触发
+   `warning: ignoring return value of 'safe_add_i32', declared with attribute 'nodiscard' [-Wunused-result]`；若加上
+   `-Werror` 则直接阻断编译。
+2. **const-preserving `strchr`**：glibc 2.43+ 下 `eq` 类型为 `const char *`，`*eq = ':'` 报
+   `error: assignment of read-only location '*eq'`；glibc 2.39 下无此宏重载，返回 `char *` 从而漏掉编译期检查（仅在运行期向只读段写入时崩溃）。
+3. **`static_assert`**：编译期直接中止并报告 `error: static assertion failed`，零运行时开销即可在 CI 中锁死结构体 ABI 大小。
+
+</details>
 
 验证后清理临时文件：
 

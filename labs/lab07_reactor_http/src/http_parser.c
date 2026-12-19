@@ -79,27 +79,39 @@ static uint8_t ascii_lower(uint8_t c)
     return -1;
 }
 
-[[nodiscard]] static const uint8_t* find_crlf(const uint8_t* data, size_t len)
+enum FindCrlfStatus : uint8_t
 {
-    if (len < 2)
+    CRLF_INCOMPLETE = 0,
+    CRLF_FOUND,
+    CRLF_INVALID,
+};
+
+[[nodiscard]] static enum FindCrlfStatus find_crlf(const uint8_t* data,
+                                                   size_t len,
+                                                   const uint8_t** out)
+{
+    *out = nullptr;
+    for (size_t i = 0; i < len; ++i)
     {
-        return nullptr;
-    }
-    size_t pos = 0;
-    while (pos + 1 < len)
-    {
-        auto cr = (const uint8_t*)memchr(data + pos, '\r', len - pos - 1);
-        if (cr == nullptr)
+        if (data[i] == '\n')
         {
-            return nullptr;
+            return CRLF_INVALID;
         }
-        if (cr[1] == '\n')
+        if (data[i] == '\r')
         {
-            return cr;
+            if (i + 1 == len)
+            {
+                return CRLF_INCOMPLETE;
+            }
+            if (data[i + 1] != '\n')
+            {
+                return CRLF_INVALID;
+            }
+            *out = data + i;
+            return CRLF_FOUND;
         }
-        pos = (size_t)(cr - data) + 1;
     }
-    return nullptr;
+    return CRLF_INCOMPLETE;
 }
 
 [[nodiscard]] static bool line_has_invalid_ctl(const uint8_t* line, size_t len, bool allow_tab)
@@ -144,7 +156,10 @@ static uint8_t ascii_lower(uint8_t c)
     return true;
 }
 
-static void parse_connection_header(const char* val, size_t len, bool* keep_alive)
+static void parse_connection_header(const char* val,
+                                    size_t len,
+                                    bool* keep_alive,
+                                    bool* saw_conn_close)
 {
     bool saw_close = false;
     bool saw_keep_alive = false;
@@ -180,20 +195,40 @@ static void parse_connection_header(const char* val, size_t len, bool* keep_aliv
         }
     }
 
+    // Connection: close is sticky across multiple Connection header lines.
     if (saw_close)
     {
+        *saw_conn_close = true;
         *keep_alive = false;
     }
-    else if (saw_keep_alive)
+    else if (saw_keep_alive && !*saw_conn_close)
     {
         *keep_alive = true;
     }
 }
 
-[[nodiscard]] static bool parse_request_line(http_request_t* req,
+[[nodiscard]] static bool is_known_unsupported_method(const uint8_t* method, size_t len)
+{
+    static const char* const UNSUPPORTED[] = {
+        "PUT", "DELETE", "OPTIONS", "PATCH", "TRACE", "CONNECT",
+    };
+    for (size_t i = 0; i < sizeof(UNSUPPORTED) / sizeof(UNSUPPORTED[0]); ++i)
+    {
+        auto ulen = strlen(UNSUPPORTED[i]);
+        if (len == ulen && memcmp(method, UNSUPPORTED[i], ulen) == 0)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] static bool parse_request_line(http_parser_t* parser,
+                                             http_request_t* req,
                                              const uint8_t* line,
                                              size_t line_len)
 {
+    parser->error_status = 400;
     if (line_len == 0 || line_has_invalid_ctl(line, line_len, false))
     {
         return false;
@@ -205,6 +240,13 @@ static void parse_connection_header(const char* val, size_t len, bool* keep_aliv
         return false;
     }
     auto method_len = (size_t)(sp1 - line);
+    for (size_t i = 0; i < method_len; ++i)
+    {
+        if (!is_http_tchar(line[i]))
+        {
+            return false;
+        }
+    }
 
     auto target_start = sp1 + 1;
     auto rem_after_sp1 = line_len - method_len - 1;
@@ -227,23 +269,6 @@ static void parse_connection_header(const char* val, size_t len, bool* keep_aliv
         return false;
     }
 
-    if (method_len == 3 && memcmp(line, "GET", 3) == 0)
-    {
-        req->method = HTTP_METHOD_GET;
-    }
-    else if (method_len == 4 && memcmp(line, "HEAD", 4) == 0)
-    {
-        req->method = HTTP_METHOD_HEAD;
-    }
-    else if (method_len == 4 && memcmp(line, "POST", 4) == 0)
-    {
-        req->method = HTTP_METHOD_POST;
-    }
-    else
-    {
-        return false;
-    }
-
     if (ver_len == 8 && memcmp(ver_start, "HTTP/1.1", 8) == 0)
     {
         req->keep_alive = true;
@@ -258,6 +283,12 @@ static void parse_connection_header(const char* val, size_t len, bool* keep_aliv
     }
     memcpy(req->version, ver_start, ver_len);
     req->version[ver_len] = '\0';
+
+    // RFC 9112 §3.2: request-target MUST NOT contain a fragment component ('#').
+    if (memchr(target_start, '#', target_len) != nullptr)
+    {
+        return false;
+    }
 
     auto qmark = (const uint8_t*)memchr(target_start, '?', target_len);
     auto path_len = (qmark != nullptr) ? (size_t)(qmark - target_start) : target_len;
@@ -284,7 +315,36 @@ static void parse_connection_header(const char* val, size_t len, bool* keep_aliv
         req->query[0] = '\0';
     }
 
-    return http_path_is_safe(req->path);
+    if (!http_path_is_safe(req->path))
+    {
+        return false;
+    }
+
+    if (method_len == 3 && memcmp(line, "GET", 3) == 0)
+    {
+        req->method = HTTP_METHOD_GET;
+    }
+    else if (method_len == 4 && memcmp(line, "HEAD", 4) == 0)
+    {
+        req->method = HTTP_METHOD_HEAD;
+    }
+    else if (method_len == 4 && memcmp(line, "POST", 4) == 0)
+    {
+        req->method = HTTP_METHOD_POST;
+    }
+    else if (is_known_unsupported_method(line, method_len))
+    {
+        parser->error_status = 405;
+        return false;
+    }
+    else
+    {
+        parser->error_status = 501;
+        return false;
+    }
+
+    parser->error_status = 0;
+    return true;
 }
 
 [[nodiscard]] static bool parse_header_line(http_request_t* req,
@@ -360,9 +420,24 @@ static void parse_connection_header(const char* val, size_t len, bool* keep_aliv
         // Reject Transfer-Encoding to prevent CL/TE request smuggling.
         return false;
     }
+    else if (ascii_ieq_n(hdr->name, name_len, "Host"))
+    {
+        if (req->has_host || val_len == 0)
+        {
+            return false;
+        }
+        for (size_t i = 0; i < val_len; ++i)
+        {
+            if (hdr->value[i] == ' ' || hdr->value[i] == '\t')
+            {
+                return false;
+            }
+        }
+        req->has_host = true;
+    }
     else if (ascii_ieq_n(hdr->name, name_len, "Connection"))
     {
-        parse_connection_header(hdr->value, val_len, &req->keep_alive);
+        parse_connection_header(hdr->value, val_len, &req->keep_alive, &req->saw_conn_close);
     }
 
     return true;
@@ -443,40 +518,20 @@ enum HttpParseResult http_parse_request(http_parser_t* parser,
         {
         case HTTP_STATE_REQUEST_LINE:
             {
-                auto crlf = find_crlf(data + pos, len - pos);
-                if (crlf == nullptr)
+                const uint8_t* crlf = nullptr;
+                auto crlf_st = find_crlf(data + pos, len - pos, &crlf);
+                if (crlf_st == CRLF_INVALID)
                 {
-                    if (len - pos > HTTP_MAX_HEADER_BYTES)
-                    {
-                        parser->state = HTTP_STATE_ERROR;
-                        *consumed = pos;
-                        return HTTP_PARSE_ERROR;
-                    }
-                    *consumed = pos;
-                    return HTTP_PARSE_INCOMPLETE;
-                }
-
-                auto line_len = (size_t)(crlf - (data + pos));
-                parser->total_header_bytes += line_len + 2;
-                if (parser->total_header_bytes > HTTP_MAX_HEADER_BYTES ||
-                    !parse_request_line(req, data + pos, line_len))
-                {
+                    parser->error_status = 400;
                     parser->state = HTTP_STATE_ERROR;
                     *consumed = pos;
                     return HTTP_PARSE_ERROR;
                 }
-                pos += line_len + 2;
-                parser->state = HTTP_STATE_HEADERS;
-                break;
-            }
-
-        case HTTP_STATE_HEADERS:
-            {
-                auto crlf = find_crlf(data + pos, len - pos);
-                if (crlf == nullptr)
+                if (crlf_st == CRLF_INCOMPLETE)
                 {
-                    if (parser->total_header_bytes + (len - pos) > HTTP_MAX_HEADER_BYTES)
+                    if (len - pos > HTTP_MAX_HEADER_BYTES)
                     {
+                        parser->error_status = 400;
                         parser->state = HTTP_STATE_ERROR;
                         *consumed = pos;
                         return HTTP_PARSE_ERROR;
@@ -489,6 +544,55 @@ enum HttpParseResult http_parse_request(http_parser_t* parser,
                 parser->total_header_bytes += line_len + 2;
                 if (parser->total_header_bytes > HTTP_MAX_HEADER_BYTES)
                 {
+                    parser->error_status = 400;
+                    parser->state = HTTP_STATE_ERROR;
+                    *consumed = pos;
+                    return HTTP_PARSE_ERROR;
+                }
+                if (!parse_request_line(parser, req, data + pos, line_len))
+                {
+                    if (parser->error_status == 0)
+                    {
+                        parser->error_status = 400;
+                    }
+                    parser->state = HTTP_STATE_ERROR;
+                    *consumed = pos;
+                    return HTTP_PARSE_ERROR;
+                }
+                pos += line_len + 2;
+                parser->state = HTTP_STATE_HEADERS;
+                break;
+            }
+
+        case HTTP_STATE_HEADERS:
+            {
+                const uint8_t* crlf = nullptr;
+                auto crlf_st = find_crlf(data + pos, len - pos, &crlf);
+                if (crlf_st == CRLF_INVALID)
+                {
+                    parser->error_status = 400;
+                    parser->state = HTTP_STATE_ERROR;
+                    *consumed = pos;
+                    return HTTP_PARSE_ERROR;
+                }
+                if (crlf_st == CRLF_INCOMPLETE)
+                {
+                    if (parser->total_header_bytes + (len - pos) > HTTP_MAX_HEADER_BYTES)
+                    {
+                        parser->error_status = 400;
+                        parser->state = HTTP_STATE_ERROR;
+                        *consumed = pos;
+                        return HTTP_PARSE_ERROR;
+                    }
+                    *consumed = pos;
+                    return HTTP_PARSE_INCOMPLETE;
+                }
+
+                auto line_len = (size_t)(crlf - (data + pos));
+                parser->total_header_bytes += line_len + 2;
+                if (parser->total_header_bytes > HTTP_MAX_HEADER_BYTES)
+                {
+                    parser->error_status = 400;
                     parser->state = HTTP_STATE_ERROR;
                     *consumed = pos;
                     return HTTP_PARSE_ERROR;
@@ -497,11 +601,29 @@ enum HttpParseResult http_parse_request(http_parser_t* parser,
                 if (line_len == 0)
                 {
                     pos += 2;
+                    // RFC 9112 §3.2: HTTP/1.1 requests MUST include exactly one Host header.
+                    if (strcmp(req->version, "HTTP/1.1") == 0 && !req->has_host)
+                    {
+                        parser->error_status = 400;
+                        parser->state = HTTP_STATE_ERROR;
+                        *consumed = pos;
+                        return HTTP_PARSE_ERROR;
+                    }
+                    // Reject unexpected non-empty request body on GET/HEAD.
+                    if ((req->method == HTTP_METHOD_GET || req->method == HTTP_METHOD_HEAD) &&
+                        req->content_length > 0)
+                    {
+                        parser->error_status = 400;
+                        parser->state = HTTP_STATE_ERROR;
+                        *consumed = pos;
+                        return HTTP_PARSE_ERROR;
+                    }
                     if (req->content_length > 0)
                     {
                         req->body = (uint8_t*)malloc(req->content_length + 1);
                         if (req->body == nullptr)
                         {
+                            parser->error_status = 500;
                             parser->state = HTTP_STATE_ERROR;
                             *consumed = pos;
                             return HTTP_PARSE_ERROR;
@@ -520,6 +642,7 @@ enum HttpParseResult http_parse_request(http_parser_t* parser,
                 {
                     if (!parse_header_line(req, data + pos, line_len))
                     {
+                        parser->error_status = 400;
                         parser->state = HTTP_STATE_ERROR;
                         *consumed = pos;
                         return HTTP_PARSE_ERROR;
@@ -614,6 +737,7 @@ bool http_path_is_safe(const char* path)
     for (size_t i = 0; path[i] != '\0'; ++i)
     {
         uint8_t c = (uint8_t)path[i];
+        bool was_encoded = false;
         if (c == '%')
         {
             if (path[i + 1] == '\0' || path[i + 2] == '\0')
@@ -628,9 +752,14 @@ bool http_path_is_safe(const char* path)
             }
             c = (uint8_t)((hi << 4) | lo);
             i += 2;
+            was_encoded = true;
         }
 
         if (c == '\0' || c == '\\' || c < 0x20u || c == 0x7Fu)
+        {
+            return false;
+        }
+        if (was_encoded && c == '/')
         {
             return false;
         }

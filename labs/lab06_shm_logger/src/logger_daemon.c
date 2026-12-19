@@ -26,7 +26,6 @@ static constexpr long IDLE_SLEEP_NS = 1'000'000L; // 1 ms
 static constexpr uint64_t NS_PER_SEC = 1'000'000'000ULL;
 static constexpr uint64_t NS_PER_MS = 1'000'000ULL;
 static constexpr mode_t LOG_FILE_MODE = 0644U;
-static constexpr size_t ROTATE_PATH_MAX = 1'024U;
 
 static const char DEFAULT_SHM_NAME[] = "/craft_shm_logger";
 static const char DEFAULT_LOG_PATH[] = "/tmp/craft_shm.log";
@@ -56,10 +55,27 @@ static void handle_stop_signal(int)
     return true;
 }
 
+[[nodiscard]] static bool validate_daemon_shm_name(const char* name)
+{
+    if (name == nullptr || name[0] != '/' || name[1] == '\0')
+    {
+        return false;
+    }
+    if (strcmp(name, "/.") == 0 || strcmp(name, "/..") == 0)
+    {
+        return false;
+    }
+    if (strchr(name + 1, '/') != nullptr)
+    {
+        return false;
+    }
+    return strlen(name) < SHM_NAME_MAX_LEN;
+}
+
 [[nodiscard]] static uint64_t current_monotonic_ms()
 {
     struct timespec ts = {};
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0)
     {
         return 0U;
     }
@@ -132,23 +148,58 @@ typedef struct
 
 [[nodiscard]] static bool writer_rotate(daemon_writer_t* writer)
 {
+    bool ok = true;
+    int saved_errno = 0;
+
     if (writer->fd >= 0)
     {
-        if (writer->dirty)
+        if (writer->dirty && fsync(writer->fd) != 0)
         {
-            (void)fsync(writer->fd);
+            saved_errno = errno;
+            fprintf(
+                stderr,
+                "[shm_logger_daemon] fsync before rotate failed for '%s': %s\n",
+                writer->log_path, strerror(saved_errno));
+            ok = false;
         }
         close(writer->fd);
         writer->fd = -1;
     }
 
-    char backup_path[ROTATE_PATH_MAX] = {};
-    auto n = snprintf(backup_path, sizeof(backup_path), "%s.1", writer->log_path);
-    if (n > 0 && (size_t)n < sizeof(backup_path))
+    if (!ok)
     {
-        (void)rename(writer->log_path, backup_path);
+        errno = saved_errno;
+        return false;
     }
 
+    auto path_len = strlen(writer->log_path);
+    auto backup_cap = path_len + 3U; // ".1\0"
+    auto backup_path = (char*)malloc(backup_cap);
+    if (backup_path == nullptr)
+    {
+        saved_errno = errno;
+        fprintf(stderr, "[shm_logger_daemon] failed to allocate backup path: %s\n",
+                strerror(saved_errno));
+        errno = saved_errno;
+        return false;
+    }
+
+    memcpy(backup_path, writer->log_path, path_len);
+    memcpy(backup_path + path_len, ".1", 3U);
+
+    if (rename(writer->log_path, backup_path) != 0 && errno != ENOENT)
+    {
+        saved_errno = errno;
+        fprintf(
+            stderr,
+            "[shm_logger_daemon] rename('%s', '%s') failed: %s\n",
+            writer->log_path, backup_path, strerror(saved_errno));
+        free(backup_path);
+        errno = saved_errno;
+        return false;
+    }
+
+    free(backup_path);
     return writer_open_file(writer);
 }
 
@@ -176,22 +227,30 @@ typedef struct
     return true;
 }
 
-static void writer_maybe_fsync(daemon_writer_t* writer, bool force)
+static bool writer_maybe_fsync(daemon_writer_t* writer, bool force)
 {
     if (!writer->dirty || writer->fd < 0)
     {
-        return;
+        return true;
     }
 
     auto now_ms = current_monotonic_ms();
     if (force || (now_ms - writer->last_fsync_ms) >= writer->fsync_interval_ms)
     {
-        if (fsync(writer->fd) == 0)
+        if (fsync(writer->fd) != 0)
         {
-            writer->dirty = false;
-            writer->last_fsync_ms = now_ms;
+            auto saved = errno;
+            fprintf(
+                stderr,
+                "[shm_logger_daemon] fsync failed for '%s': %s\n",
+                writer->log_path, strerror(saved));
+            errno = saved;
+            return false;
         }
+        writer->dirty = false;
+        writer->last_fsync_ms = now_ms;
     }
+    return true;
 }
 
 [[nodiscard]] static bool writer_append_entry(
@@ -217,6 +276,15 @@ static void writer_maybe_fsync(daemon_writer_t* writer, bool force)
         --clean_len;
     }
 
+    /* Replace embedded '\0', '\r', '\n', and ASCII control bytes with spaces. */
+    char sanitized[SHM_LOG_MSG_MAX] = {};
+    for (size_t i = 0U; i < clean_len; ++i)
+    {
+        auto ch = (unsigned char)entry->msg[i];
+        sanitized[i] = (char)((ch < 0x20U || ch == 0x7FU) ? ' ' : ch);
+    }
+    sanitized[clean_len] = '\0';
+
     auto sec = (time_t)(entry->timestamp_ns / NS_PER_SEC);
     auto nsec = (uint32_t)(entry->timestamp_ns % NS_PER_SEC);
     struct tm tm_val = {};
@@ -232,14 +300,14 @@ static void writer_maybe_fsync(daemon_writer_t* writer, bool force)
             "%04d-%02d-%02d %02d:%02d:%02d.%09" PRIu32 " [%-5s] [pid=%" PRId32 "] %.*s\n",
             tm_val.tm_year + 1900, tm_val.tm_mon + 1, tm_val.tm_mday,
             tm_val.tm_hour, tm_val.tm_min, tm_val.tm_sec, nsec,
-            level_str, entry->pid, (int)clean_len, entry->msg);
+            level_str, entry->pid, (int)clean_len, sanitized);
     }
     else
     {
         written = snprintf(
             dest, avail,
             "%" PRIu64 " [%-5s] [pid=%" PRId32 "] %.*s\n",
-            entry->timestamp_ns, level_str, entry->pid, (int)clean_len, entry->msg);
+            entry->timestamp_ns, level_str, entry->pid, (int)clean_len, sanitized);
     }
 
     if (written > 0)
@@ -252,7 +320,7 @@ static void writer_maybe_fsync(daemon_writer_t* writer, bool force)
 
 [[nodiscard]] static bool parse_u64(const char* str, uint64_t* out_val)
 {
-    if (str == nullptr || str[0] == '\0' || str[0] == '-')
+    if (str == nullptr || str[0] < '0' || str[0] > '9')
     {
         return false;
     }
@@ -334,6 +402,12 @@ int main(int argc, char* argv[])
         }
     }
 
+    if (!validate_daemon_shm_name(shm_name))
+    {
+        fprintf(stderr, "Invalid shared memory name: '%s'\n", shm_name);
+        return 2;
+    }
+
     if (!install_signal_handlers())
     {
         perror("sigaction");
@@ -403,7 +477,7 @@ int main(int argc, char* argv[])
         {
             if (!writer_append_entry(writer, &entry))
             {
-                perror("write");
+                fprintf(stderr, "[shm_logger_daemon] append/flush failed: %s\n", strerror(errno));
                 exit_code = 1;
                 g_stop_requested = 1;
                 break;
@@ -416,11 +490,11 @@ int main(int argc, char* argv[])
         {
             if (!writer_flush(writer))
             {
-                perror("write");
+                fprintf(stderr, "[shm_logger_daemon] flush failed: %s\n", strerror(errno));
                 exit_code = 1;
                 break;
             }
-            writer_maybe_fsync(writer, false);
+            (void)writer_maybe_fsync(writer, false);
 
             struct timespec idle_ts = {
                 .tv_sec = 0,
@@ -432,11 +506,11 @@ int main(int argc, char* argv[])
         {
             if (!writer_flush(writer))
             {
-                perror("write");
+                fprintf(stderr, "[shm_logger_daemon] flush failed: %s\n", strerror(errno));
                 exit_code = 1;
                 break;
             }
-            writer_maybe_fsync(writer, true);
+            (void)writer_maybe_fsync(writer, true);
         }
     }
 
@@ -445,7 +519,8 @@ int main(int argc, char* argv[])
     {
         if (!writer_append_entry(writer, &entry))
         {
-            perror("write");
+            fprintf(stderr, "[shm_logger_daemon] flush failed during shutdown: %s\n",
+                    strerror(errno));
             exit_code = 1;
             break;
         }
@@ -454,10 +529,13 @@ int main(int argc, char* argv[])
 
     if (exit_code == 0 && !writer_flush(writer))
     {
-        perror("write");
+        fprintf(stderr, "[shm_logger_daemon] final flush failed: %s\n", strerror(errno));
         exit_code = 1;
     }
-    writer_maybe_fsync(writer, true);
+    if (!writer_maybe_fsync(writer, true))
+    {
+        exit_code = 1;
+    }
 
     auto total_dropped = shm_ring_dropped(ring);
     if (writer->fd >= 0)

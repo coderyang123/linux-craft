@@ -33,10 +33,20 @@ static void print_usage(const char* prog)
     {
         return false;
     }
-    errno = 0;
-    char* end = nullptr;
-    auto val = strtoul(str, &end, 10);
-    if (errno != 0 || end == str || *end != '\0' || val == 0UL || val > 65'535UL)
+    unsigned long val = 0UL;
+    for (size_t i = 0; str[i] != '\0'; ++i)
+    {
+        if (str[i] < '0' || str[i] > '9')
+        {
+            return false;
+        }
+        val = val * 10UL + (unsigned long)(str[i] - '0');
+        if (val > 65'535UL)
+        {
+            return false;
+        }
+    }
+    if (val == 0UL)
     {
         return false;
     }
@@ -140,22 +150,41 @@ int main(int argc, char** argv)
         if (strcmp(arg, "--replicaof") == 0 && i + 1 < argc)
         {
             const char* spec = argv[++i];
-            const char* colon = strrchr(spec, ':');
-            if (colon == nullptr || colon == spec)
+            const char* host_start = spec;
+            size_t hlen = 0U;
+            const char* port_str = nullptr;
+            if (spec[0] == '[')
             {
-                fprintf(stderr, "Error: --replicaof expects <host:port>\n");
-                return EXIT_FAILURE;
+                const char* close_br = strchr(spec + 1, ']');
+                if (close_br == nullptr || close_br == spec + 1 || close_br[1] != ':')
+                {
+                    fprintf(stderr, "Error: --replicaof expects <host:port> or <[ipv6]:port>\n");
+                    return EXIT_FAILURE;
+                }
+                host_start = spec + 1;
+                hlen = (size_t)(close_br - host_start);
+                port_str = close_br + 2;
             }
-            auto hlen = (size_t)(colon - spec);
+            else
+            {
+                const char* colon = strrchr(spec, ':');
+                if (colon == nullptr || colon == spec || strchr(spec, ':') != colon)
+                {
+                    fprintf(stderr, "Error: --replicaof expects <host:port> or <[ipv6]:port>\n");
+                    return EXIT_FAILURE;
+                }
+                hlen = (size_t)(colon - spec);
+                port_str = colon + 1;
+            }
             if (hlen >= sizeof(replica_host_buf))
             {
                 fprintf(stderr, "Error: master hostname too long\n");
                 return EXIT_FAILURE;
             }
-            memcpy(replica_host_buf, spec, hlen);
+            memcpy(replica_host_buf, host_start, hlen);
             replica_host_buf[hlen] = '\0';
             uint16_t mport = 0U;
-            if (!parse_port(colon + 1, &mport))
+            if (!parse_port(port_str, &mport))
             {
                 fprintf(stderr, "Error: invalid master port in --replicaof\n");
                 return EXIT_FAILURE;

@@ -4,6 +4,7 @@
 
 #include "parser.h"
 
+#include <stdckdint.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -64,12 +65,21 @@ static void strbuf_free(strbuf_t* buf)
 
 [[nodiscard]] static bool strbuf_push(strbuf_t* buf, char c)
 {
-    if (buf->len + 1 >= buf->cap)
+    size_t needed = 0;
+    if (ckd_add(&needed, buf->len, (size_t)2))
     {
-        size_t new_cap = (buf->cap == 0) ? STRBUF_INITIAL_CAP : buf->cap * 2;
-        if (new_cap <= buf->cap)
+        return false;
+    }
+    if (needed > buf->cap)
+    {
+        size_t new_cap = STRBUF_INITIAL_CAP;
+        if (buf->cap != 0 && ckd_mul(&new_cap, buf->cap, (size_t)2))
         {
             return false;
+        }
+        if (new_cap < needed)
+        {
+            new_cap = needed;
         }
         auto grown = (char*)realloc(buf->data, new_cap);
         if (grown == nullptr)
@@ -109,7 +119,7 @@ static void command_free(command_t* cmd)
         {
             free(cmd->argv[i]);
         }
-        free(cmd->argv);
+        free((void*)cmd->argv);
     }
     free(cmd->input_file);
     free(cmd->output_file);
@@ -129,19 +139,36 @@ static void command_free(command_t* cmd)
         set_error(err_buf, err_buf_size, "too many arguments in command");
         return SHELL_ERR_LIMIT;
     }
-    if (cmd->argc + 2 > cmd->capacity)
+    size_t needed = 0;
+    if (ckd_add(&needed, cmd->argc, (size_t)2))
     {
-        size_t new_cap =
-            (cmd->capacity == 0) ? ARGV_INITIAL_CAP : cmd->capacity * 2;
+        free(word);
+        set_error(err_buf, err_buf_size, "too many arguments in command");
+        return SHELL_ERR_LIMIT;
+    }
+    if (needed > cmd->capacity)
+    {
+        size_t new_cap = ARGV_INITIAL_CAP;
+        if (cmd->capacity != 0 && ckd_mul(&new_cap, cmd->capacity, (size_t)2))
+        {
+            new_cap = SHELL_MAX_ARGS;
+        }
         if (new_cap > SHELL_MAX_ARGS)
         {
             new_cap = SHELL_MAX_ARGS;
         }
-        if (new_cap < cmd->argc + 2)
+        if (new_cap < needed)
         {
-            new_cap = cmd->argc + 2;
+            new_cap = needed;
         }
-        auto grown = (char**)realloc(cmd->argv, new_cap * sizeof(char*));
+        size_t alloc_bytes = 0;
+        if (ckd_mul(&alloc_bytes, new_cap, sizeof(char*)))
+        {
+            free(word);
+            set_error(err_buf, err_buf_size, "out of memory");
+            return SHELL_ERR_NOMEM;
+        }
+        auto grown = (char**)realloc((void*)cmd->argv, alloc_bytes);
         if (grown == nullptr)
         {
             free(word);
@@ -168,17 +195,37 @@ static void command_free(command_t* cmd)
         set_error(err_buf, err_buf_size, "too many commands in pipeline");
         return SHELL_ERR_LIMIT;
     }
-    if (pipeline->count + 1 > pipeline->capacity)
+    size_t needed = 0;
+    if (ckd_add(&needed, pipeline->count, (size_t)1))
     {
-        size_t new_cap = (pipeline->capacity == 0)
-                             ? PIPELINE_INITIAL_CAP
-                             : pipeline->capacity * 2;
+        command_free(cmd);
+        set_error(err_buf, err_buf_size, "too many commands in pipeline");
+        return SHELL_ERR_LIMIT;
+    }
+    if (needed > pipeline->capacity)
+    {
+        size_t new_cap = PIPELINE_INITIAL_CAP;
+        if (pipeline->capacity != 0 &&
+            ckd_mul(&new_cap, pipeline->capacity, (size_t)2))
+        {
+            new_cap = SHELL_MAX_COMMANDS;
+        }
         if (new_cap > SHELL_MAX_COMMANDS)
         {
             new_cap = SHELL_MAX_COMMANDS;
         }
-        auto grown =
-            (command_t*)realloc(pipeline->commands, new_cap * sizeof(command_t));
+        if (new_cap < needed)
+        {
+            new_cap = needed;
+        }
+        size_t alloc_bytes = 0;
+        if (ckd_mul(&alloc_bytes, new_cap, sizeof(command_t)))
+        {
+            command_free(cmd);
+            set_error(err_buf, err_buf_size, "out of memory");
+            return SHELL_ERR_NOMEM;
+        }
+        auto grown = (command_t*)realloc(pipeline->commands, alloc_bytes);
         if (grown == nullptr)
         {
             command_free(cmd);
@@ -209,7 +256,12 @@ static void command_free(command_t* cmd)
         end--;
     }
     size_t len = end - start;
-    auto copy = (char*)malloc(len + 1);
+    size_t alloc_bytes = 0;
+    if (ckd_add(&alloc_bytes, len, (size_t)1))
+    {
+        return nullptr;
+    }
+    auto copy = (char*)malloc(alloc_bytes);
     if (copy == nullptr)
     {
         return nullptr;
@@ -455,6 +507,11 @@ void pipeline_free(pipeline_t* pipeline)
     }
 
     pipeline_init(out_pipeline);
+    if (strnlen(line, SHELL_MAX_LINE) >= SHELL_MAX_LINE)
+    {
+        set_error(err_buf, err_buf_size, "input line exceeds maximum length");
+        return SHELL_ERR_LIMIT;
+    }
     lexer_t lex = {.src = line, .pos = 0};
     command_t current = {};
     bool expecting_command = false;

@@ -278,17 +278,37 @@ static void test_parse_malformed_requests()
     printf("[TEST] test_parse_malformed_requests\n");
 
     static const char* BAD_CASES[] = {
-        "INVALID / HTTP/1.1\r\n\r\n",
-        "GET / HTTP/2.0\r\n\r\n",
-        "GET  / HTTP/1.1\r\n\r\n",
-        "GET relative/path HTTP/1.1\r\n\r\n",
-        "GET / HTTP/1.1\r\nBadHeaderNoColon\r\n\r\n",
-        "GET / HTTP/1.1\r\nBad Name: val\r\n\r\n",
-        "POST /echo HTTP/1.1\r\nContent-Length: -5\r\n\r\n",
-        "POST /echo HTTP/1.1\r\nContent-Length: 12abc\r\n\r\n",
-        "POST /echo HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello",
-        "POST /echo HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
-        "GET / HTTP/1.1\r\nContent-Length: 999999999999\r\n\r\n",
+        "INVALID / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET / HTTP/2.0\r\nHost: localhost\r\n\r\n",
+        "GET  / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET relative/path HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nBadHeaderNoColon\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nBad Name: val\r\n\r\n",
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: -5\r\n\r\n",
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12abc\r\n\r\n",
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 9\r\n\r\nhello",
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 999999999999\r\n\r\n",
+        // Missing, empty, or duplicate Host header
+        "GET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: \r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a.local\r\nHost: b.local\r\n\r\n",
+        "GET / HTTP/1.0\r\nHost: a.local\r\nHost: a.local\r\n\r\n",
+        // Host header containing whitespace
+        "GET / HTTP/1.1\r\nHost: a b\r\n\r\n",
+        // Fragment in request target
+        "GET /index.html#section HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /echo?a=1#frag HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        // Unexpected body on GET / HEAD
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello",
+        "HEAD /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\nx",
+        // Bare CR / bare LF
+        "GET / HTTP/1.1\nHost: localhost\r\n\r\n",
+        "GET / HTTP/1.1\rHost: localhost\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: localhost\n\r\n",
+        "GET / HTTP/1.1\r\nHost: local\rhost\r\n\r\n",
+        "GET / HTTP/1.1\n",
+        "GET / HTTP/1.1\rX",
     };
 
     constexpr size_t NUM_BAD = sizeof(BAD_CASES) / sizeof(BAD_CASES[0]);
@@ -307,6 +327,209 @@ static void test_parse_malformed_requests()
         EXPECT(res == HTTP_PARSE_ERROR);
         http_request_reset(&req);
     }
+}
+
+static void test_host_and_sticky_connection_and_methods()
+{
+    printf("[TEST] test_host_and_sticky_connection_and_methods\n");
+
+    // HTTP/1.0 may omit Host and GET with Content-Length: 0 is allowed.
+    static const char HTTP10_NO_HOST[] =
+        "GET /health HTTP/1.0\r\n"
+        "Content-Length: 0\r\n"
+        "\r\n";
+    {
+        http_parser_t parser = {};
+        http_request_t req = {};
+        http_parser_init(&parser);
+        http_request_init(&req);
+        size_t consumed = 0;
+        auto res = http_parse_request(&parser, &req,
+                                      (const uint8_t*)HTTP10_NO_HOST,
+                                      sizeof(HTTP10_NO_HOST) - 1, &consumed);
+        EXPECT(res == HTTP_PARSE_OK);
+        EXPECT(strcmp(req.version, "HTTP/1.0") == 0);
+        EXPECT(req.keep_alive == false);
+        http_request_reset(&req);
+    }
+
+    // Sticky Connection: close cannot be overridden by a later Connection: keep-alive.
+    static const char STICKY_CLOSE_1[] =
+        "GET /health HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: close\r\n"
+        "Connection: keep-alive\r\n"
+        "\r\n";
+    static const char STICKY_CLOSE_2[] =
+        "GET /health HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: keep-alive, close\r\n"
+        "Connection: keep-alive\r\n"
+        "\r\n";
+    static const char STICKY_CLOSE_3[] =
+        "GET /health HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Connection: keep-alive\r\n"
+        "Connection: close\r\n"
+        "\r\n";
+    const char* sticky_cases[] = {STICKY_CLOSE_1, STICKY_CLOSE_2, STICKY_CLOSE_3};
+    for (size_t i = 0; i < sizeof(sticky_cases) / sizeof(sticky_cases[0]); ++i)
+    {
+        http_parser_t parser = {};
+        http_request_t req = {};
+        http_parser_init(&parser);
+        http_request_init(&req);
+        size_t consumed = 0;
+        auto res = http_parse_request(&parser, &req,
+                                      (const uint8_t*)sticky_cases[i],
+                                      strlen(sticky_cases[i]), &consumed);
+        EXPECT(res == HTTP_PARSE_OK);
+        EXPECT(req.keep_alive == false);
+        http_request_reset(&req);
+    }
+
+    // Known unsupported methods -> 405 Method Not Allowed; unknown token -> 501 Not Implemented.
+    static const char* M405[] = {
+        "PUT /item HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "DELETE /item HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "OPTIONS / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    };
+    for (size_t i = 0; i < sizeof(M405) / sizeof(M405[0]); ++i)
+    {
+        http_parser_t parser = {};
+        http_request_t req = {};
+        http_parser_init(&parser);
+        http_request_init(&req);
+        size_t consumed = 0;
+        auto res = http_parse_request(&parser, &req,
+                                      (const uint8_t*)M405[i], strlen(M405[i]), &consumed);
+        EXPECT(res == HTTP_PARSE_ERROR);
+        EXPECT(parser.error_status == 405);
+        http_request_reset(&req);
+    }
+
+    static const char M501[] = "FOOBAR / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    {
+        http_parser_t parser = {};
+        http_request_t req = {};
+        http_parser_init(&parser);
+        http_request_init(&req);
+        size_t consumed = 0;
+        auto res = http_parse_request(&parser, &req,
+                                      (const uint8_t*)M501, sizeof(M501) - 1, &consumed);
+        EXPECT(res == HTTP_PARSE_ERROR);
+        EXPECT(parser.error_status == 501);
+        http_request_reset(&req);
+    }
+}
+
+static void test_limits()
+{
+    printf("[TEST] test_limits\n");
+
+    // Buffer max cap rejection.
+    craft_buf_t buf = {};
+    EXPECT(!buf_init(&buf, CRAFT_BUF_MAX_CAP + 1));
+    EXPECT(buf_init(&buf, 64));
+    uint8_t dummy = 'X';
+    EXPECT(!buf_append(&buf, &dummy, CRAFT_BUF_MAX_CAP + 1));
+    buf_free(&buf);
+
+    // Too many headers (> HTTP_MAX_HEADERS).
+    craft_buf_t req_buf = {};
+    EXPECT(buf_init(&req_buf, 1024));
+    EXPECT(buf_append_str(&req_buf, "GET / HTTP/1.1\r\nHost: localhost\r\n"));
+    for (size_t i = 0; i < HTTP_MAX_HEADERS; ++i)
+    {
+        EXPECT(buf_append_fmt(&req_buf, "X-H%zu: v\r\n", i));
+    }
+    EXPECT(buf_append_str(&req_buf, "\r\n"));
+    {
+        http_parser_t parser = {};
+        http_request_t req = {};
+        http_parser_init(&parser);
+        http_request_init(&req);
+        size_t consumed = 0;
+        auto res = http_parse_request(&parser, &req,
+                                      buf_peek(&req_buf), buf_readable(&req_buf), &consumed);
+        EXPECT(res == HTTP_PARSE_ERROR);
+        EXPECT(parser.error_status == 400);
+        http_request_reset(&req);
+    }
+
+    // Header name length limit (>= HTTP_MAX_HEADER_NAME_LEN).
+    buf_clear(&req_buf);
+    EXPECT(buf_append_str(&req_buf, "GET / HTTP/1.1\r\nHost: localhost\r\n"));
+    for (size_t i = 0; i < HTTP_MAX_HEADER_NAME_LEN; ++i)
+    {
+        EXPECT(buf_append(&req_buf, "A", 1));
+    }
+    EXPECT(buf_append_str(&req_buf, ": val\r\n\r\n"));
+    {
+        http_parser_t parser = {};
+        http_request_t req = {};
+        http_parser_init(&parser);
+        http_request_init(&req);
+        size_t consumed = 0;
+        EXPECT(http_parse_request(&parser, &req, buf_peek(&req_buf), buf_readable(&req_buf),
+            &consumed) == HTTP_PARSE_ERROR);
+        http_request_reset(&req);
+    }
+
+    // Header value length limit (>= HTTP_MAX_HEADER_VAL_LEN).
+    buf_clear(&req_buf);
+    EXPECT(buf_append_str(&req_buf, "GET / HTTP/1.1\r\nHost: localhost\r\nX-Big: "));
+    for (size_t i = 0; i < HTTP_MAX_HEADER_VAL_LEN; ++i)
+    {
+        EXPECT(buf_append(&req_buf, "B", 1));
+    }
+    EXPECT(buf_append_str(&req_buf, "\r\n\r\n"));
+    {
+        http_parser_t parser = {};
+        http_request_t req = {};
+        http_parser_init(&parser);
+        http_request_init(&req);
+        size_t consumed = 0;
+        EXPECT(http_parse_request(&parser, &req, buf_peek(&req_buf), buf_readable(&req_buf),
+            &consumed) == HTTP_PARSE_ERROR);
+        http_request_reset(&req);
+    }
+
+    // Total header bytes limit (> HTTP_MAX_HEADER_BYTES).
+    buf_clear(&req_buf);
+    EXPECT(buf_append_str(&req_buf, "GET / HTTP/1.1\r\nHost: localhost\r\n"));
+    for (size_t i = 0; i < HTTP_MAX_HEADER_BYTES; ++i)
+    {
+        EXPECT(buf_append(&req_buf, "C", 1));
+    }
+    {
+        http_parser_t parser = {};
+        http_request_t req = {};
+        http_parser_init(&parser);
+        http_request_init(&req);
+        size_t consumed = 0;
+        EXPECT(http_parse_request(&parser, &req, buf_peek(&req_buf), buf_readable(&req_buf),
+            &consumed) == HTTP_PARSE_ERROR);
+        http_request_reset(&req);
+    }
+
+    // Body max limit (HTTP_MAX_BODY_BYTES + 1).
+    buf_clear(&req_buf);
+    EXPECT(buf_append_fmt(&req_buf,
+        "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n",
+        HTTP_MAX_BODY_BYTES + 1));
+    {
+        http_parser_t parser = {};
+        http_request_t req = {};
+        http_parser_init(&parser);
+        http_request_init(&req);
+        size_t consumed = 0;
+        EXPECT(http_parse_request(&parser, &req, buf_peek(&req_buf), buf_readable(&req_buf),
+            &consumed) == HTTP_PARSE_ERROR);
+        http_request_reset(&req);
+    }
+
+    buf_free(&req_buf);
 }
 
 static void test_path_traversal_rejection()
@@ -329,9 +552,12 @@ static void test_path_traversal_rejection()
     EXPECT(!http_path_is_safe("/%2e%2e/etc/passwd"));
     EXPECT(!http_path_is_safe("/%2E./secret"));
     EXPECT(!http_path_is_safe("/a%2f..%2fb"));
+    EXPECT(!http_path_is_safe("/a%2fb"));
+    EXPECT(!http_path_is_safe("/a%5cb"));
     EXPECT(!http_path_is_safe("/dir\\file.txt"));
     EXPECT(!http_path_is_safe("/index.html%00.png"));
     EXPECT(!http_path_is_safe("/bad%2"));
+    EXPECT(http_path_is_safe("/hello%20world.txt"));
 
     static const char TRAVERSAL_REQ[] =
         "GET /static/../../etc/passwd HTTP/1.1\r\n"
@@ -360,6 +586,8 @@ int main()
     test_parse_keepalive_pipelining();
     test_parse_post_chunked_boundaries();
     test_parse_malformed_requests();
+    test_host_and_sticky_connection_and_methods();
+    test_limits();
     test_path_traversal_rejection();
 
     if (g_failures == 0)

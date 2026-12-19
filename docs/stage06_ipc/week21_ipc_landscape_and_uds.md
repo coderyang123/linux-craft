@@ -54,10 +54,10 @@
 ### 关键选型黄金法则
 
 - **只传控制命令或复杂双向 RPC** -> 优先 `AF_UNIX`（需要消息边界选 `SOCK_SEQPACKET`，字节流选 `SOCK_STREAM`）。
-- **超高吞吐、微秒/纳秒级低延迟数据面** -> **POSIX 共享内存（或 `memfd_create`）+ 无锁环形队列**，需要阻塞唤醒时再搭配 **
-  `eventfd` + `epoll`** 充当“门铃”（Doorbell）。
-- **需要在无亲缘进程间共享已打开的内核对象（Socket、memfd、epoll fd、文件）** -> 唯一正道是 `AF_UNIX` 辅助消息 **
-  `SCM_RIGHTS`**。
+- **超高吞吐、微秒/纳秒级低延迟数据面** -> **POSIX 共享内存（或 `memfd_create`）+ 无锁环形队列**，需要阻塞唤醒时再搭配
+  **`eventfd` + `epoll`** 充当“门铃”（Doorbell）。
+- **需要在无亲缘进程间共享已打开的内核对象（Socket、memfd、epoll fd、文件）** -> 唯一正道是 `AF_UNIX` 辅助消息
+  **`SCM_RIGHTS`**。
 
 ---
 
@@ -76,8 +76,8 @@
 - **`SOCK_STREAM`**：可靠、有序的字节流（无消息边界，需应用层自行设计长度前缀或分隔符，语义类似本地 TCP）。
 - **`SOCK_DGRAM`**：保留消息边界的数据报。注意：与 UDP 不同，Linux 本地 `AF_UNIX` + `SOCK_DGRAM` 写入内核队列本身
   **是可靠且有序的**，但队列满时会阻塞或返回 `EAGAIN`。
-- **`SOCK_SEQPACKET`**： **本地 RPC 神器！** 既有 `listen`/`accept` 的面向连接语义，又自动 **保留每条消息的严格边界与顺序**
-  ，彻底免除应用层拆包/粘包解析逻辑。
+- **`SOCK_SEQPACKET`**：**本地 RPC 神器！** 既有 `listen`/`accept` 的面向连接语义，又自动**保留每条消息的严格边界与顺序**，
+  彻底免除应用层拆包/粘包解析逻辑。
 
 ### 3.3 文件系统路径 vs 抽象命名空间（Abstract Namespace）
 
@@ -96,8 +96,8 @@ struct sockaddr_un {
 2. **Linux 专属抽象命名空间（Abstract Namespace）**：
     - 将 `sun_path[0]` 设为 `'\0'`，从 `sun_path[1]` 开始存放自定义名称（例如 `"\0craft_ctrl_bus"`），传给 `bind`/`connect`
       的 `addrlen` 必须精确为 `offsetof(struct sockaddr_un, sun_path) + 1 + name_len`（不要包含末尾多余的 `\0` 填充字节）。
-    - **核心优势**：完全存活于内核内存哈希表中， **不触碰文件系统**， **进程退出或被 `SIGKILL` 杀掉后由内核自动秒级回收**
-      ，永无残留 `.sock` 文件问题！
+    - **核心优势**：完全存活于内核内存哈希表中，**不触碰文件系统**，**进程退出或被 `SIGKILL` 杀掉后由内核自动秒级回收**，
+      永无残留 `.sock` 文件问题！
 
 ```c
 #ifndef _GNU_SOURCE
@@ -167,8 +167,9 @@ struct sockaddr_un {
 
 1. **必须至少发送 1 字节普通载荷（`iovec`）**：在 Linux 上仅发送控制消息而 `iov_len == 0` 在 `SOCK_STREAM` 上可能被内核忽略或与
    EOF 混淆，因此固定附带 1 字节同步标签。
-2. **严格对齐与反严格别名违例**：使用 `alignas(struct cmsghdr)` 声明控制消息缓冲区，并通过 `memcpy` 读写 `CMSG_DATA(cmsg)`
-   ，避免未对齐解引用导致未定义行为。
+2. **严格对齐与反严格别名违例**：使用 `alignas(struct cmsghdr)` 声明控制消息缓冲区，并通过 `memcpy` 读写
+   `CMSG_DATA(cmsg)`，
+   避免未对齐解引用导致未定义行为。
 
 ```c
 #ifndef _GNU_SOURCE
@@ -266,12 +267,17 @@ struct sockaddr_un {
 }
 ```
 
+> **边界安全提示（`MSG_CTRUNC` 与多余 `SCM_RIGHTS` FD 泄漏）**：上述最小示例假设对端每次仅发送 1 个 FD。在不可信或复杂生产协议中，必须检查
+> `msg.msg_flags & MSG_CTRUNC`（发生截断说明部分控制消息或 FD 已被内核丢弃/未完整收下），并遍历每个 `SCM_RIGHTS` 控制消息中的
+> **全部** `int` 数组项——除保留所需 FD 外，必须立即 `close()` 所有多余接收到的 FD（内核已经把它们安装进本进程 `fdtable`
+> ！），否则会造成难以察觉的文件描述符泄漏。
+
 ---
 
 ## 5. 轻量级内核事件通知：`eventfd()`
 
-当我们需要在多进程/多线程之间仅传递“ **有新数据到达，请醒来**”的信号时，使用 Pipe 会浪费两个 FD 和整整 64 KiB
-内核环形页缓存。Linux 专为此设计了 `eventfd`。
+当我们需要在多进程/多线程之间仅传递“**有新数据到达，请醒来**”的信号时，使用 Pipe 会占用两个 FD，且其默认 64 KiB 内核环形缓冲（16
+页，**在首次写入时按需惰性分配**）对纯通知场景过于笨重。Linux 专为此设计了 `eventfd`。
 
 ### 5.1 内核实现本质
 
@@ -281,7 +287,7 @@ struct sockaddr_un {
 - **`write(efd, &inc, sizeof(uint64_t))`**：将 `inc` 累加到内核计数器。如果新值大于 0，立即唤醒阻塞在 `read`/`poll`/
   `epoll_wait` 上的等待者。
 - **`read(efd, &val, sizeof(uint64_t))`**：
-    - 默认模式：一次性读出当前累计总数 `val`，并将内核计数器清零（ **自动事件合并**！生产者连续触发 1'000 次通知，消费者只需
+    - 默认模式：一次性读出当前累计总数 `val`，并将内核计数器清零（**自动事件合并**！生产者连续触发 1'000 次通知，消费者只需
       1 次 `read()` 醒来批量处理）。
     - 信号量模式（`EFD_SEMAPHORE`）：每次 `read()` 返回 `1`，内核计数器减 `1`。
 - **关键标志位**：生产环境一律指定 `EFD_NONBLOCK | EFD_CLOEXEC`，完美接入 `epoll` 事件循环。

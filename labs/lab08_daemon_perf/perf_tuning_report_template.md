@@ -1,21 +1,21 @@
 # 工业级 Linux 系统性能调优报告模板
 
-> **适用场景**：用于阶段八 `perf_arena` 性能调优实验归档，及阶段九 `craft-kv` 压测与生产上线前性能评审。  
+> **适用场景**：用于阶段八 `perf_arena` 性能调优实验归档，及阶段九 `craft-kv` 压测与性能评审。  
 > **填写原则**：所有结论必须以可复现的实测数据（墙钟时间、吞吐、PMU 硬件计数器、火焰图占比、`strace`/`bpftrace` 分布）为支撑，拒绝主观臆测。
 
 ---
 
 ## 1. 报告元信息与基准环境
 
-| 项目                    | 填写内容                                                         |
-|:------------------------|:-----------------------------------------------------------------|
-| **调优目标系统 / 模块** | 例：`lab08_daemon_perf` / `perf_arena`（或 `craft-kv` 存储引擎） |
-| **负责人与日期**        | `<姓名>` / `YYYY-MM-DD`                                          |
-| **Git Commit Hash**     | `<git rev-parse --short HEAD>`                                   |
-| **CPU 型号与核心拓扑**  | `<lscpu: 型号 / 物理核 / 逻辑核 / L1d / L2 / L3 容量>`           |
-| **物理内存与操作系统**  | `<RAM 容量>` / `Ubuntu 24.04 LTS` / `<uname -r>`                 |
-| **编译器与构建参数**    | `<gcc --version>` / `-std=c23 -O2 -g -fno-omit-frame-pointer`    |
-| **复现命令**            | `./build/bin/perf_arena --mode=compare --bench=all`              |
+| 项目                    | 填写内容                                                                            |
+|:------------------------|:------------------------------------------------------------------------------------|
+| **调优目标系统 / 模块** | 例：`lab08_daemon_perf` / `perf_arena`（或 `craft-kv` 存储引擎）                    |
+| **负责人与日期**        | `<姓名>` / `YYYY-MM-DD`                                                             |
+| **Git Commit Hash**     | `<git rev-parse --short HEAD>`                                                      |
+| **CPU 型号与核心拓扑**  | `<lscpu: 型号 / 物理核 / 逻辑核 / L1d / L2 / L3 容量>`                              |
+| **物理内存与操作系统**  | `<RAM 容量>` / `Ubuntu 24.04 LTS` / `<uname -r>`                                    |
+| **编译器与构建参数**    | `<gcc-14 --version>` / `-std=c23 -O2 -g -fno-omit-frame-pointer` (`RelWithDebInfo`) |
+| **复现命令**            | `./build/bin/perf_arena --mode=compare --bench=all`                                 |
 
 ---
 
@@ -41,9 +41,9 @@
 
 ## 3. 硬件 PMU 计数器采集（`perf stat`）
 
-> 采集命令参考：
+> 采集命令参考（权限受限时建议 `sudo sysctl -w kernel.perf_event_paranoid=1`，仅需内核符号时临时设为 `-1` 并在采集后恢复）：
 >
-`perf stat -e cycles,instructions,cache-references,cache-misses,L1-dcache-loads,L1-dcache-load-misses,branch-misses,context-switches -- ./build/bin/perf_arena --mode=<naive|optimized> --bench=<target>`
+> `perf stat -e cycles,instructions,cache-references,cache-misses,L1-dcache-loads,L1-dcache-load-misses,branch-misses,context-switches -- ./build/bin/perf_arena --mode=<naive|optimized> --bench=<target>`
 
 | PMU 硬件事件                   | Naive 基线值 | Optimized 优化值 |   变化幅度   | 底层微架构归因                            |
 |:-------------------------------|:------------:|:----------------:|:------------:|:------------------------------------------|
@@ -62,7 +62,8 @@
 
 ### 4.1 CPU 火焰图关键发现（`perf record` + `FlameGraph`）
 
-- **采样参数**：`perf record -F 99 -g --call-graph dwarf`（帧指针保留 `-fno-omit-frame-pointer`）
+- **采样参数**：`perf record -F 99 -g --call-graph fp`（`perf_arena` 已启用 `-fno-omit-frame-pointer`；无法重编的第三方库可改用
+  `--call-graph dwarf`）
 - **火焰图归档路径**：`<如 labs/lab08_daemon_perf/perf_artifacts_.../perf_naive_cache_flamegraph.svg>`
 - **Top 3 宽平顶（Plateau）热点函数**：
     1. `<函数名 1>` — 占总采样 `<XX.X%>`：根因 `<如列优先步长 16 KiB 触发 L1d & TLB 抖动>`

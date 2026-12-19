@@ -23,6 +23,7 @@ static void check_impl(bool cond, const char* expr, const char* test_name,
     {
         g_failed++;
         fprintf(stderr, "[FAIL] %s (line %d): %s\n", test_name, line, expr);
+        abort();
     }
 }
 
@@ -72,6 +73,21 @@ static void test_quotes_and_escapes()
     CHECK(strcmp(p.commands[0].argv[6], "") == 0);
     CHECK(strcmp(p.commands[0].argv[7], "") == 0);
     CHECK(p.commands[0].argv[8] == nullptr);
+
+    pipeline_free(&p);
+
+    // Double-quote escapes: \$, \", \\, and literal \ for non-special chars
+    const char* dq_input = "echo \"\\$HOME\" \"\\\"\" \"\\\\\" \"\\n\\a\"";
+    status = pipeline_parse(dq_input, &p, err, sizeof(err));
+    CHECK(status == SHELL_OK);
+    CHECK(p.count == 1);
+    CHECK(p.commands[0].argc == 5);
+    CHECK(strcmp(p.commands[0].argv[0], "echo") == 0);
+    CHECK(strcmp(p.commands[0].argv[1], "$HOME") == 0);
+    CHECK(strcmp(p.commands[0].argv[2], "\"") == 0);
+    CHECK(strcmp(p.commands[0].argv[3], "\\") == 0);
+    CHECK(strcmp(p.commands[0].argv[4], "\\n\\a") == 0);
+    CHECK(p.commands[0].argv[5] == nullptr);
 
     pipeline_free(&p);
 }
@@ -141,8 +157,34 @@ static void test_redirections()
     status = pipeline_parse("echo hi > first.txt >> second.txt", &p, err,
                             sizeof(err));
     CHECK(status == SHELL_OK);
+    CHECK(p.count == 1);
+    CHECK(p.commands[0].output_file != nullptr);
     CHECK(strcmp(p.commands[0].output_file, "second.txt") == 0);
     CHECK(p.commands[0].output_mode == REDIR_APPEND);
+    pipeline_free(&p);
+
+    // Leading redirections before command name
+    status = pipeline_parse("< in.txt cat", &p, err, sizeof(err));
+    CHECK(status == SHELL_OK);
+    CHECK(p.count == 1);
+    CHECK(p.commands[0].argc == 1);
+    CHECK(strcmp(p.commands[0].argv[0], "cat") == 0);
+    CHECK(p.commands[0].input_file != nullptr);
+    CHECK(strcmp(p.commands[0].input_file, "in.txt") == 0);
+    CHECK(p.commands[0].output_file == nullptr);
+    pipeline_free(&p);
+
+    status = pipeline_parse("< in.txt > out.txt cat -n", &p, err, sizeof(err));
+    CHECK(status == SHELL_OK);
+    CHECK(p.count == 1);
+    CHECK(p.commands[0].argc == 2);
+    CHECK(strcmp(p.commands[0].argv[0], "cat") == 0);
+    CHECK(strcmp(p.commands[0].argv[1], "-n") == 0);
+    CHECK(p.commands[0].input_file != nullptr);
+    CHECK(strcmp(p.commands[0].input_file, "in.txt") == 0);
+    CHECK(p.commands[0].output_file != nullptr);
+    CHECK(strcmp(p.commands[0].output_file, "out.txt") == 0);
+    CHECK(p.commands[0].output_mode == REDIR_TRUNCATE);
     pipeline_free(&p);
 }
 
@@ -173,10 +215,23 @@ static void test_empty_and_comments()
     pipeline_t p = {};
     char err[SHELL_MAX_ERRMSG] = {};
 
-    CHECK(pipeline_parse("", &p, err, sizeof(err)) == SHELL_EMPTY);
-    CHECK(pipeline_parse("   \t\r\n", &p, err, sizeof(err)) == SHELL_EMPTY);
-    CHECK(pipeline_parse("   # pure comment line", &p, err, sizeof(err)) ==
-        SHELL_EMPTY);
+    static const char* const empty_inputs[] = {
+        "",
+        "   \t\r\n",
+        "   # pure comment line",
+    };
+    for (size_t i = 0; i < sizeof(empty_inputs) / sizeof(empty_inputs[0]); ++i)
+    {
+        err[0] = 'X';
+        CHECK(pipeline_parse(empty_inputs[i], &p, err, sizeof(err)) ==
+            SHELL_EMPTY);
+        CHECK(p.count == 0);
+        CHECK(p.capacity == 0);
+        CHECK(p.commands == nullptr);
+        CHECK(p.raw_line == nullptr);
+        CHECK(!p.background);
+        CHECK(err[0] == '\0');
+    }
 
     auto status =
         pipeline_parse("echo foo#bar # trailing comment", &p, err, sizeof(err));
@@ -220,26 +275,86 @@ static void test_syntax_errors()
     }
 }
 
+static void test_null_arguments()
+{
+    pipeline_t p = {};
+    char err[SHELL_MAX_ERRMSG] = {};
+
+    CHECK(pipeline_parse(nullptr, &p, err, sizeof(err)) == SHELL_ERR_SYNTAX);
+    CHECK(err[0] != '\0');
+    CHECK(pipeline_parse("echo hi", nullptr, err, sizeof(err)) ==
+        SHELL_ERR_SYNTAX);
+    CHECK(err[0] != '\0');
+
+    // err_buf == nullptr must work for both valid and failing parses
+    CHECK(pipeline_parse("echo ok", &p, nullptr, 0) == SHELL_OK);
+    CHECK(p.count == 1);
+    CHECK(p.commands[0].argc == 2);
+    CHECK(strcmp(p.commands[0].argv[1], "ok") == 0);
+    pipeline_free(&p);
+
+    CHECK(pipeline_parse("| bad", &p, nullptr, 0) == SHELL_ERR_SYNTAX);
+    CHECK(p.count == 0);
+    CHECK(p.commands == nullptr);
+    pipeline_free(&p);
+
+    CHECK(pipeline_parse("| bad", &p, nullptr, 64) == SHELL_ERR_SYNTAX);
+    CHECK(p.count == 0);
+    pipeline_free(&p);
+}
+
 static void test_limits()
 {
-    // Build a command line exceeding SHELL_MAX_COMMANDS
-    char big_pipe[SHELL_MAX_COMMANDS * 8 + 64] = {};
+    // Build a command line at exact SHELL_MAX_COMMANDS boundary
+    char exact_pipe[SHELL_MAX_COMMANDS * 8 + 64] = {};
     size_t pos = 0;
-    for (size_t i = 0; i < SHELL_MAX_COMMANDS + 2; ++i)
+    for (size_t i = 0; i < SHELL_MAX_COMMANDS; ++i)
     {
-        int written = snprintf(big_pipe + pos, sizeof(big_pipe) - pos,
+        int written = snprintf(exact_pipe + pos, sizeof(exact_pipe) - pos,
                                (i == 0) ? "true" : " | true");
-        if (written > 0 && (size_t)written < sizeof(big_pipe) - pos)
-        {
-            pos += (size_t)written;
-        }
+        CHECK(written > 0 && (size_t)written < sizeof(exact_pipe) - pos);
+        pos += (size_t)written;
     }
 
     pipeline_t p = {};
     char err[SHELL_MAX_ERRMSG] = {};
-    auto status = pipeline_parse(big_pipe, &p, err, sizeof(err));
+    auto status = pipeline_parse(exact_pipe, &p, err, sizeof(err));
+    CHECK(status == SHELL_OK);
+    CHECK(p.count == SHELL_MAX_COMMANDS);
+    pipeline_free(&p);
+
+    // Build a command line exceeding SHELL_MAX_COMMANDS
+    char big_pipe[SHELL_MAX_COMMANDS * 8 + 64] = {};
+    pos = 0;
+    for (size_t i = 0; i < SHELL_MAX_COMMANDS + 2; ++i)
+    {
+        int written = snprintf(big_pipe + pos, sizeof(big_pipe) - pos,
+                               (i == 0) ? "true" : " | true");
+        CHECK(written > 0 && (size_t)written < sizeof(big_pipe) - pos);
+        pos += (size_t)written;
+    }
+
+    status = pipeline_parse(big_pipe, &p, err, sizeof(err));
     CHECK(status == SHELL_ERR_LIMIT);
     CHECK(p.count == 0);
+    pipeline_free(&p);
+
+    // Build a command line at exact SHELL_MAX_ARGS - 1 boundary
+    char exact_args[SHELL_MAX_ARGS * 4 + 64] = {};
+    pos = 0;
+    for (size_t i = 0; i < SHELL_MAX_ARGS - 1; ++i)
+    {
+        int written = snprintf(exact_args + pos, sizeof(exact_args) - pos,
+                               (i == 0) ? "echo" : " a");
+        CHECK(written > 0 && (size_t)written < sizeof(exact_args) - pos);
+        pos += (size_t)written;
+    }
+
+    status = pipeline_parse(exact_args, &p, err, sizeof(err));
+    CHECK(status == SHELL_OK);
+    CHECK(p.count == 1);
+    CHECK(p.commands[0].argc == SHELL_MAX_ARGS - 1);
+    CHECK(p.commands[0].argv[SHELL_MAX_ARGS - 1] == nullptr);
     pipeline_free(&p);
 
     // Build a command line exceeding SHELL_MAX_ARGS
@@ -249,15 +364,38 @@ static void test_limits()
     {
         int written = snprintf(big_args + pos, sizeof(big_args) - pos,
                                (i == 0) ? "echo" : " a");
-        if (written > 0 && (size_t)written < sizeof(big_args) - pos)
-        {
-            pos += (size_t)written;
-        }
+        CHECK(written > 0 && (size_t)written < sizeof(big_args) - pos);
+        pos += (size_t)written;
     }
 
     status = pipeline_parse(big_args, &p, err, sizeof(err));
     CHECK(status == SHELL_ERR_LIMIT);
     CHECK(p.count == 0);
+    pipeline_free(&p);
+
+    // Exact maximum accepted line length (SHELL_MAX_LINE - 1 bytes + '\0')
+    char max_line[SHELL_MAX_LINE + 16] = {};
+    const char prefix[] = "echo ";
+    const size_t prefix_len = sizeof(prefix) - 1;
+    memcpy(max_line, prefix, prefix_len);
+    memset(max_line + prefix_len, 'x', SHELL_MAX_LINE - 1 - prefix_len);
+    max_line[SHELL_MAX_LINE - 1] = '\0';
+
+    status = pipeline_parse(max_line, &p, err, sizeof(err));
+    CHECK(status == SHELL_OK);
+    CHECK(p.count == 1);
+    CHECK(p.commands[0].argc == 2);
+    pipeline_free(&p);
+
+    // Line of length SHELL_MAX_LINE must be rejected with SHELL_ERR_LIMIT
+    max_line[SHELL_MAX_LINE - 1] = 'x';
+    max_line[SHELL_MAX_LINE] = '\0';
+    err[0] = '\0';
+    status = pipeline_parse(max_line, &p, err, sizeof(err));
+    CHECK(status == SHELL_ERR_LIMIT);
+    CHECK(p.count == 0);
+    CHECK(p.commands == nullptr);
+    CHECK(err[0] != '\0');
     pipeline_free(&p);
 }
 
@@ -270,6 +408,7 @@ int main()
     test_background_flag();
     test_empty_and_comments();
     test_syntax_errors();
+    test_null_arguments();
     test_limits();
 
     printf("test_myshell_parser: %d assertions passed, %d failed\n", g_passed,

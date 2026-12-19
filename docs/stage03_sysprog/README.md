@@ -1,8 +1,11 @@
 # 阶段三：Linux 核心系统编程（第 7~11 周）
 
 > **阶段定位**：正式跨越“调用库函数”与“直接驾驭 Linux 内核”的分水岭。本阶段以 **纯现代 C23（ISO/IEC 9899:2024）** 深入剖析
-> Linux 文件 I/O、进程生命周期、可靠信号、作业控制与管道重定向四大内核子系统，并独立构建工业级交互式 Mini-Shell **
-> `lab03_myshell`**。
+> Linux 文件 I/O、进程生命周期、可靠信号、作业控制与管道重定向四大内核子系统，并走读、排错与拓展交互式 Mini-Shell
+> **`lab03_myshell`**。
+>
+> **练习模式**：不同于阶段二（TDD 留空骨架），**阶段三至阶段九**采用 **完整参考实现 walkthrough + 故障排错实验（
+> `debug_exercise.md`）+ 进阶拓展挑战** 模式。
 
 ---
 
@@ -30,14 +33,15 @@
 
 ## 阶段验收标准
 
-1. **构建零警告**：在 `-std=c23 -Wall -Wextra -pedantic` 下（GCC 13/14 或 Clang 19+）编译 `myshell_core`、`myshell` 与
-   `test_myshell_parser` 零警告通过。
-2. **测试全绿**：`ctest` 执行 `lab03_myshell_parser_test` 全部断言通过，且在 AddressSanitizer / LeakSanitizer 下零内存泄漏。
+1. **构建零警告**：在 `-std=c23 -Wall -Wextra -pedantic` 下（GCC 14+，即 `gcc-14`，或 Clang 19+；Ubuntu 24.04 默认 `gcc` 13.3
+   缺少完整 C23 支持）编译 `myshell_core`、`myshell`、`test_myshell_parser` 与 `test_shell_integration` 零警告通过。
+2. **测试全绿**：`ctest` 执行 `lab03_myshell_parser_test` 与 `lab03_myshell_integration_test` 全部断言通过，且在
+   AddressSanitizer / LeakSanitizer 下零内存泄漏。
 3. **运行时零资源泄漏**：连续执行多级管道、重定向与后台作业后，`/proc/<myshell_pid>/fd` 无残留文件描述符，系统无 `Z`
    状态僵尸进程残留。
 4. **排错闭环**：能独立使用 `strace -f`、`/proc/<PID>/fd` 与 `ps` 复现并诊断 `debug_exercise.md` 中的全部 3 类生产故障。
 
 ---
 
-**上一阶段**：[阶段二：Modern C23 核心语言、ELF 二进制剖析与构建系统](../stage02_build/README.md) ·
+**上一阶段**：[阶段二：C 底层心智、Modern C23、ELF 二进制与构建系统](../stage02_build/README.md) ·
 **下一阶段**：[阶段四：Linux 内存管理深度剖析与高性能 Slab 内存池实战](../stage04_memory/README.md)

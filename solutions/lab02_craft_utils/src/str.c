@@ -105,13 +105,27 @@ enum CraftErr craft_str_append_n(craft_str_t* s, const char* bytes, size_t n)
         return CRAFT_ERR_OVERFLOW;
     }
 
+    bool aliases = false;
+    size_t src_off = 0;
+    if (s->data != nullptr && s->cap > 0)
+    {
+        auto buf_start = (uintptr_t)s->data;
+        auto src_addr = (uintptr_t)bytes;
+        if (src_addr >= buf_start && (src_addr - buf_start) < s->cap)
+        {
+            aliases = true;
+            src_off = (size_t)(src_addr - buf_start);
+        }
+    }
+
     auto err = craft_str_reserve(s, new_len);
     if (err != CRAFT_OK)
     {
         return err;
     }
 
-    memcpy(s->data + s->len, bytes, n);
+    const char* src = aliases ? (s->data + src_off) : bytes;
+    memmove(s->data + s->len, src, n);
     s->len = new_len;
     s->data[s->len] = '\0';
     return CRAFT_OK;
@@ -160,24 +174,46 @@ enum CraftErr craft_str_append_fmt(craft_str_t* s, const char* fmt, ...)
         return CRAFT_ERR_OVERFLOW;
     }
 
-    auto err = craft_str_reserve(s, new_len);
-    if (err != CRAFT_OK)
+    /* Format into a temporary buffer so fmt and %s arguments may safely alias s->data. */
+    constexpr size_t STACK_BUF_SIZE = 256;
+    char stack_buf[STACK_BUF_SIZE] = {};
+    char* tmp = stack_buf;
+    bool heap_tmp = false;
+    if (add_len >= STACK_BUF_SIZE)
     {
-        va_end(args);
-        return err;
+        size_t tmp_cap = 0;
+        if (ckd_add(&tmp_cap, add_len, (size_t)1))
+        {
+            va_end(args);
+            return CRAFT_ERR_OVERFLOW;
+        }
+        tmp = (char*)malloc(tmp_cap);
+        if (tmp == nullptr)
+        {
+            va_end(args);
+            return CRAFT_ERR_NOMEM;
+        }
+        heap_tmp = true;
     }
 
-    int written = vsnprintf(s->data + s->len, add_len + 1, fmt, args);
+    int written = vsnprintf(tmp, add_len + 1, fmt, args);
     va_end(args);
 
     if (written < 0 || (size_t)written != add_len)
     {
-        s->data[s->len] = '\0';
+        if (heap_tmp)
+        {
+            free(tmp);
+        }
         return CRAFT_ERR_IO;
     }
 
-    s->len += add_len;
-    return CRAFT_OK;
+    auto err = craft_str_append_n(s, tmp, add_len);
+    if (heap_tmp)
+    {
+        free(tmp);
+    }
+    return err;
 }
 
 bool craft_str_slice_eq(

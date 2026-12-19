@@ -24,6 +24,8 @@
  *     ISO-8601 毫秒时间戳，如 2026-12-12T20:15:30.123。
  *   - 彩色模式下前缀格式："%s.%03d %s[%-5s]%s %s:%d: "（例如 INFO 对应 "\033[32m[INFO ]\033[0m"）。
  *   - 无色模式下前缀格式："%s.%03d [%-5s] %s:%d: "。
+ *   - 使用 pthread_mutex_t 保护全局状态读写，并覆盖整个写入过程以防 craft_log_set_stream() 与
+ *     craft_log_write() 竞争或提前关闭旧流（注意：craft_log_* 不可在信号处理函数中调用）。
  *   - 用 flockfile(out) / funlockfile(out) 包裹整行输出（使用 C23 va_start(args)）并 fflush(out)。
  */
 
@@ -69,7 +71,8 @@ void craft_log_write(
      * TODO(Milestone 4):
      *   1. 级别过滤：level < min_level || level >= CRAFT_LOG_LEVEL_OFF || fmt == nullptr 直接返回。
      *   2. 解析目标流（nullptr 时使用 stderr）和是否启用颜色（AUTO 时检查 isatty(fileno(out)) == 1）。
-     *   3. 格式化时间戳与文件名 basename（使用 C23 const-preserving strrchr(file, '/')）。
+     *   3. 格式化时间戳（localtime_r 失败或 strftime 返回 0 时回退为 "0000-00-00 00:00:00"）与
+     *      文件名 basename（C23 const-preserving strrchr 需 glibc 2.43+，Ubuntu 24.04 glibc 2.39 返回 char*）。
      *   4. 加锁输出前缀 + va_start(args) + vfprintf(out, fmt, args) + va_end(args) + '\n' + fflush + 解锁。
      */
 }

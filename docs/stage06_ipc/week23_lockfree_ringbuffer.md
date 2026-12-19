@@ -1,7 +1,8 @@
 # 阶段六（第 23 周）：跨进程无锁环形缓冲区（Vyukov 有界 MPSC Ring Buffer）深度剖析
 
-> **模块目标**：彻底掌握工业界最经典的 **Dmitry Vyukov 有界无锁 MPSC 环形队列** 原理、每槽位 `sequence` 票据状态机、C23
-> Acquire-Release 内存屏障证明，以及 `alignas(64)` 缓存行隔离消除伪共享的工程实践。
+> **模块目标**：彻底掌握经典的 **Dmitry Vyukov 有界无锁 MPSC 环形队列**原理、每槽位 `sequence` 票据状态机、C23
+> Acquire-Release 内存屏障证明，以及 `alignas(64)` 缓存行隔离消除伪共享的工程实践，同时客观认识其在生产者 `SIGKILL`
+> 崩溃下的边界限制。
 
 ---
 
@@ -15,7 +16,17 @@
    系统调用与线程上下文切换，彻底葬送共享内存的纳秒级优势。
 3. **优先级反转与尾延迟抖动**：低优先级生产者持锁被调度器抢占，导致所有高优先级业务进程被迫排队等待。
 
-**终极解法**：采用 **无锁（Lock-Free）有界 MPSC（Multi-Producer Single-Consumer，多生产者单消费者）环形队列**！
+**常用方案及其真实边界**：在正常运行的跨进程日志热路径中，**无锁（Lock-Free）有界 MPSC（Multi-Producer
+Single-Consumer）环形队列**
+消除了 `futex` 阻塞与锁竞争；**但必须诚实指出：纯 Vyukov MPSC 并不是针对 `SIGKILL` 的“防崩溃终极解法”！**
+如果某个生产者进程恰巧在 `CAS(&enqueue_pos, pos -> pos + 1)` 成功之后、**执行 `store(&slot->sequence, pos + 1, release)`
+之前**被
+`kill -9` 或 OOM Killer 强杀，该槽位的 `sequence` 将永远停留在 `pos`，导致单消费者在该票号处**永久停滞（stalled
+head-of-line）**，后续绕圈的生产者也会最终填满队列开始丢弃。
+生产环境中若需容忍生产者任意时刻硬崩溃，通常需叠加额外工程机制：
+
+- **每生产者独立 SPSC 队列**（崩溃仅影响单一进程分片，互不阻塞）。
+- **租约 / 心跳与槽位超时跳过**（记录写入者 PID/纪元与启动时间，守护进程检测到 PID 死亡或超时后标记该槽为“毒槽”并推进游标）。
 
 ---
 
@@ -111,14 +122,18 @@
 
 ### 3.3 队列判满的严格数学证明
 
-当某生产者读取当前 `pos = enqueue_pos` 并检查 `seq = slots[pos & mask].sequence` 时，存在且仅存在三种情况：
+当某生产者读取当前 `pos = enqueue_pos` 并检查 `seq = slots[pos & mask].sequence` 时，计算**回绕安全差值**
+`int64_t diff = (int64_t)(seq - pos);`（避免直接比较无符号 `seq < pos` 在极长运行周期回绕后出错），存在且仅存在三种情况：
 
-1. **`seq == pos`**：该槽位正好等待本轮票号 `pos` 写入 -> 立即执行 `CAS(&enqueue_pos, &pos, pos + 1)` 争抢认领。若 CAS 失败，
+1. **`diff == 0`（即 `seq == pos`）**：该槽位正好等待本轮票号 `pos` 写入 -> 立即执行 `CAS(&enqueue_pos, &pos, pos + 1)`
+   争抢认领。若 CAS 失败，
    `pos` 自动被更新为最新的 `enqueue_pos`，直接进入下一轮循环。
-2. **`seq < pos`**：该槽位上还停留在上一轮的票号（`pos - C` 正在写入中，或 `pos - C + 1` 尚未被消费者读走）。且因为
-   `enqueue_pos` 只有在槽位 `sequence >= ticket` 后才会推进，若 `seq < pos` 则 `pos` **不可能过时**，队列 **严格已满**
-   ！生产者原子递增 `dropped_count` 并立即非阻塞返回 `false`。
-3. **`seq > pos`**：说明其他生产者早已抢走 `pos` 并推进发布了后续票号，当前局部 `pos` 已经过时 -> 重新读取 `enqueue_pos`
+2. **`diff < 0`（等价于未回绕时的 `seq < pos`）**：该槽位上还停留在上一轮的票号（`pos - C` 正在写入中，或 `pos - C + 1`
+   尚未被消费者读走）。且因为
+   `enqueue_pos` 只有在槽位 `sequence >= ticket` 后才会推进，若 `diff < 0` 则 `pos` **不可能过时**，队列**严格已满**！
+   生产者原子递增 `dropped_count` 并立即非阻塞返回 `false`。
+3. **`diff > 0`（即 `seq > pos`）**：说明其他生产者早已抢走 `pos` 并推进发布了后续票号，当前局部 `pos` 已经过时 -> 重新读取
+   `enqueue_pos`
    重试。
 
 ---
@@ -181,16 +196,18 @@ Vyukov 环形队列只需要精准的 **Acquire-Release 配对** 即可建立完
 | [enqueue_pos 8B][dequeue_pos 8B][dropped_count 8B][slots[0] ...] |  <-- 多核疯狂乒乓失效！
 +-------------------------------------------------------------------+
 
-工业级布局（C23 alignas(64) 彻底隔离）：
-Cache Line 0 [0..63]:    [magic | version | capacity | slot_size | ready | pad...]  (只读冷数据)
+参考级布局（C23 alignas(64) 彻底隔离）：
+Cache Line 0 [0..63]:    [magic | version | capacity | slot_size | ready | header_size | msg_max | pad]  (只读冷数据)
 Cache Line 1 [64..127]:  [enqueue_pos  (8B)] [56B padding]                          (生产者热写)
 Cache Line 2 [128..191]: [dequeue_pos  (8B)] [56B padding]                          (消费者热写)
 Cache Line 3 [192..255]: [dropped_count(8B)] [56B padding]                          (满载背压统计)
-Cache Line 4+ [256..]:   slots[0] (320B = 5*64B) | slots[1] (320B = 5*64B) | ...    (槽位间零伪共享)
+Cache Line 4+ [256..]:   slots[0] (384B = 6*64B) | slots[1] (384B = 6*64B) | ...    (sequence 与 payload 再隔离)
 ```
 
-注意： **槽位结构体 `shm_log_slot_t` 本身也加上 `alignas(64)`**，使其大小对齐到 `320` 字节（恰好 5 条缓存行），从而保证并发写入相邻
-`slots[k]` 和 `slots[k+1]` 的两个生产者之间也彻底消除伪共享！
+注意：**槽位结构体 `shm_log_slot_t` 不仅自身按 `alignas(64)` 对齐，还将 `timestamp_ns` 也放在 `alignas(64)` 的新缓存行（偏移
+`64`）上**，使单槽总大小达到 `384` 字节（恰好 6 条缓存行），总头部
+`sizeof(shm_ring_header_t) == 4*64 + 4096*384 == 1'573'120` 字节！这样不仅相邻槽位零伪共享，连**同一个槽位内的 `sequence`
+票据与载荷字段之间**也彻底避免了伪共享！
 
 ---
 
@@ -205,7 +222,8 @@ static constexpr size_t SHM_LOG_MSG_MAX = 256U;
 
 typedef struct {
     alignas(SHM_CACHE_LINE_SIZE) _Atomic uint64_t sequence;
-    uint64_t timestamp_ns;
+    /* 将 payload 与 sequence 隔离在不同缓存行，消除同槽位伪共享 */
+    alignas(SHM_CACHE_LINE_SIZE) uint64_t timestamp_ns;
     int32_t pid;
     uint8_t level;
     uint8_t reserved;
@@ -214,7 +232,10 @@ typedef struct {
 } shm_log_slot_t;
 
 static_assert(alignof(shm_log_slot_t) == SHM_CACHE_LINE_SIZE);
+static_assert(sizeof(shm_log_slot_t) == 384U);
 static_assert(sizeof(shm_log_slot_t) % SHM_CACHE_LINE_SIZE == 0U);
+static_assert(offsetof(shm_log_slot_t, sequence) == 0U);
+static_assert(offsetof(shm_log_slot_t, timestamp_ns) == SHM_CACHE_LINE_SIZE);
 ```
 
 ### 生产者入队（非阻塞、背压丢弃统计）
@@ -227,8 +248,9 @@ static_assert(sizeof(shm_log_slot_t) % SHM_CACHE_LINE_SIZE == 0U);
     for (;;) {
         auto slot = &hdr->slots[pos & SHM_RING_MASK];
         auto seq = atomic_load_explicit(&slot->sequence, memory_order_acquire);
+        int64_t diff = (int64_t)(seq - pos);
 
-        if (seq == pos) {
+        if (diff == 0) {
             if (atomic_compare_exchange_weak_explicit(
                     &hdr->enqueue_pos, &pos, pos + 1U,
                     memory_order_relaxed, memory_order_relaxed)) {
@@ -249,7 +271,7 @@ static_assert(sizeof(shm_log_slot_t) % SHM_CACHE_LINE_SIZE == 0U);
                 atomic_store_explicit(&slot->sequence, pos + 1U, memory_order_release);
                 return true;
             }
-        } else if (seq < pos) {
+        } else if (diff < 0) {
             // 队列已满：非阻塞背压丢弃，绝不拖垮业务主线程！
             atomic_fetch_add_explicit(&hdr->dropped_count, 1U, memory_order_relaxed);
             return false;
@@ -263,7 +285,7 @@ static_assert(sizeof(shm_log_slot_t) % SHM_CACHE_LINE_SIZE == 0U);
 
 ### 为什么日志系统选择“非阻塞丢弃 + 统计 `dropped_count`”而非阻塞等待？
 
-在核心交易/网关进程中， **日志永远是辅助系统，绝不能因为磁盘 I/O 卡顿或日志守护进程故障而阻塞核心业务请求**！
+在核心交易/网关进程中，**日志永远是辅助系统，绝不能因为磁盘 I/O 卡顿或日志守护进程故障而阻塞核心业务请求**！
 采用非阻塞背压丢弃策略：
 
 - 正常情况下，消费者守护进程通过 64 KiB 聚合写盘速度极快，队列几乎保持近空。

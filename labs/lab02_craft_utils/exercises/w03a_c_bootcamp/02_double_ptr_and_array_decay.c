@@ -6,6 +6,10 @@
 /* 错误示范：按值传递一级指针，只修改了形参副本 p，调用方的实参纹丝不动（且会泄漏！） */
 static void broken_alloc(char* p, size_t n)
 {
+    if (n == 0)
+    {
+        return;
+    }
     char* mem = (char*)malloc(n);
     if (mem != nullptr)
     {

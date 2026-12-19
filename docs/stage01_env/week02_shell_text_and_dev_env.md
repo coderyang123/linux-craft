@@ -139,7 +139,7 @@ grep -Ev '^\s*(#|$)' /etc/ssh/sshd_config
 
 ### 3.2 `sed`：流式编辑与原地替换
 
-`sed` 逐行读入 **模式空间（Pattern Space）**，应用编辑脚本后输出，内存占用恒为 $O (1)$（单行级别），可轻松处理 10 GB 文件。
+`sed` 逐行读入 **模式空间（Pattern Space）**，应用编辑脚本后输出，内存占用恒为 $O(1)$（单行级别），可轻松处理 10 GB 文件。
 
 ```bash
 # 1. 只打印第 100 到 120 行 (-n 抑制默认输出，p 打印匹配行)
@@ -233,12 +233,16 @@ sudo apt update && sudo apt install -y \
 ```
 
 > **为什么同时安装 `gcc-14` 与 `clang-19` / `clang-tidy-19`？**
-> - Ubuntu 24.04 默认的 `gcc` 是 GCC 13.3，对绝大多数 C23 特性已支持良好；而 `gcc-14` 提供了更完整的 C23 支持（含
-    `nullptr`、`constexpr`、`auto`、`typeof`、`enum : uint8_t`、`{}`、数字分隔符 `'` 与 const-preserving `strchr`）。
+> - Ubuntu 24.04 默认的 `gcc` 是 GCC 13.3，仅支持 `-std=c2x` 且缺少 `<stdckdint.h>` 等 C23 特性；必须显式使用 **`gcc-14`**
+>   （或 Clang 19+）才能完整支持 `-std=c23`（含 `nullptr`、`constexpr`、`auto`、`typeof`、`enum : uint8_t`、`{}`、数字分隔符 `'`
+>   与 `<stdckdint.h>`）。
+> - **关于 const-preserving `strchr` / `strrchr` / `strstr` / `memchr`（WG14 N3020）**：该特性属于 **C 标准库（glibc
+>   2.43+）** 改动，而非 `gcc-14` 编译器自身特性！在 Ubuntu 24.04 自带的 **glibc 2.39** 上，`strchr(const_ptr, '=')` 仍返回
+>   `char *`；需在 glibc 2.43+ 环境中才能得到 `const char *` 并在修改结果时触发编译错误。
 > - 后续第 5 周将使用 `clang-tidy-19` 进行 C23 静态代码分析，同时 `clang-19` 可用于双编译器交叉验证。Ubuntu 24.04 官方
-    `noble-updates/universe` 源已直接提供 `clang-19` 与 `clang-tidy-19`（如需代码格式化或 LSP 索引，也可按需加装
-    `clang-format-19`、`clangd-19`）； **切勿**误装无版本号的默认元包 `clang` / `clang-tidy`（它们指向 `18.x`，尚未支持 C23
-    `constexpr`，直接解析本仓库头文件会报错）。
+>   `noble-updates/universe` 源已直接提供 `clang-19` 与 `clang-tidy-19`（如需代码格式化或 LSP 索引，也可按需加装
+>   `clang-format-19`、`clangd-19`）；**切勿**误装无版本号的默认元包 `clang` / `clang-tidy`（它们指向 `18.x`，尚未支持 C23
+>   `constexpr`，直接解析本仓库头文件会报错）。
 
 ### 4.2 将 GCC 14 设为默认编译器（可选推荐）
 
@@ -264,11 +268,12 @@ cat <<'EOF' > /tmp/c23_smoke.c
 
 enum Status : uint8_t {
     STATUS_OK = 0,
+    STATUS_ERR = 1,
 };
 
 [[nodiscard]] static enum Status check_val(int v) {
     constexpr int THRESHOLD = 1'000;
-    return v >= THRESHOLD ? STATUS_OK : STATUS_OK;
+    return v >= THRESHOLD ? STATUS_OK : STATUS_ERR;
 }
 
 int main() {
@@ -281,7 +286,7 @@ int main() {
 }
 EOF
 
-gcc -std=c23 -Wall -Wextra -Werror -pedantic /tmp/c23_smoke.c -o /tmp/c23_smoke && /tmp/c23_smoke
+gcc-14 -std=c23 -Wall -Wextra -Werror -pedantic /tmp/c23_smoke.c -o /tmp/c23_smoke && /tmp/c23_smoke
 rm -f /tmp/c23_smoke.c /tmp/c23_smoke
 ```
 
@@ -292,8 +297,8 @@ chmod +x labs/lab01_sys_inspect/env_bootstrap_check.sh
 ./labs/lab01_sys_inspect/env_bootstrap_check.sh
 ```
 
-> **WSL2 关键性能提示**：务必将代码仓库存放在 Linux 原生 ext4 文件系统（如 `/home/<user>/...`）， **切勿**放在 `/mnt/c/...`
-> 。跨 9P 协议挂载盘编译大型 C/C++ 项目，I/O 延迟会暴增 10 倍以上且容易引发文件权限位异常。
+> **WSL2 关键性能提示**：务必将代码仓库存放在 Linux 原生 ext4 文件系统（如 `/home/<user>/...`），**切勿**放在 `/mnt/c/...`。跨
+> 9P 协议挂载盘编译大型 C/C++ 项目，I/O 延迟会暴增 10 倍以上且容易引发文件权限位异常。
 
 ---
 

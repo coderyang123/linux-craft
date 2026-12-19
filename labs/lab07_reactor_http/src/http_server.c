@@ -14,7 +14,6 @@
 #include <inttypes.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +23,8 @@
 #include <unistd.h>
 
 static constexpr size_t CONN_READ_CHUNK = 4'096;
+static constexpr size_t CONN_READ_BUDGET_PER_TICK = 262'144;
+static constexpr size_t CONN_MAX_READ_BUF = HTTP_MAX_BODY_BYTES + HTTP_MAX_HEADER_BYTES + 4'096;
 static constexpr size_t CONN_INIT_BUF_CAP = 4'096;
 static constexpr size_t SENDFILE_CHUNK_SIZE = 262'144;
 static constexpr int64_t NS_PER_SECOND = 1'000'000'000LL;
@@ -41,6 +42,7 @@ typedef struct http_conn
     off_t file_offset;
     size_t file_remaining;
     int64_t last_active_ns;
+    bool peer_eof;
     bool close_after_write;
     bool want_write;
     struct http_conn* prev;
@@ -55,6 +57,8 @@ struct http_server
     uint32_t idle_timeout_sec;
     char* doc_root;
     size_t doc_root_len;
+    bool accept_paused;
+    bool destroying;
     http_conn_t* conn_head;
     http_conn_t* conn_tail;
     http_server_stats_t stats;
@@ -182,6 +186,102 @@ static void close_conn(http_conn_t* conn)
     return "application/octet-stream";
 }
 
+[[nodiscard]] static const char* response_http_version(const http_request_t* req)
+{
+    if (req != nullptr && strcmp(req->version, "HTTP/1.0") == 0)
+    {
+        return "HTTP/1.0";
+    }
+    return "HTTP/1.1";
+}
+
+[[nodiscard]] static int hex_digit_val(uint8_t c)
+{
+    if (c >= '0' && c <= '9')
+    {
+        return (int)(c - '0');
+    }
+    if (c >= 'a' && c <= 'f')
+    {
+        return 10 + (int)(c - 'a');
+    }
+    if (c >= 'A' && c <= 'F')
+    {
+        return 10 + (int)(c - 'A');
+    }
+    return -1;
+}
+
+// Single-pass percent decoding for static paths; rejects encoded '/', '\', NUL, CTL, and '..'.
+[[nodiscard]] static bool percent_decode_once(const char* src, char* dst, size_t dst_cap)
+{
+    if (src == nullptr || dst == nullptr || dst_cap < 2 || src[0] != '/')
+    {
+        return false;
+    }
+
+    size_t out = 0;
+    size_t seg_len = 0;
+    size_t seg_dots = 0;
+    for (size_t i = 0; src[i] != '\0'; ++i)
+    {
+        uint8_t c = (uint8_t)src[i];
+        bool was_encoded = false;
+        if (c == '%')
+        {
+            if (src[i + 1] == '\0' || src[i + 2] == '\0')
+            {
+                return false;
+            }
+            auto hi = hex_digit_val((uint8_t)src[i + 1]);
+            auto lo = hex_digit_val((uint8_t)src[i + 2]);
+            if (hi < 0 || lo < 0)
+            {
+                return false;
+            }
+            c = (uint8_t)((hi << 4) | lo);
+            i += 2;
+            was_encoded = true;
+        }
+        if (c == '\0' || c == '\\' || c < 0x20u || c == 0x7Fu)
+        {
+            return false;
+        }
+        if (was_encoded && c == '/')
+        {
+            return false;
+        }
+        if (c == '/')
+        {
+            if (seg_len == 2 && seg_dots == 2)
+            {
+                return false;
+            }
+            seg_len = 0;
+            seg_dots = 0;
+        }
+        else
+        {
+            ++seg_len;
+            if (c == '.')
+            {
+                ++seg_dots;
+            }
+        }
+        if (out + 1 >= dst_cap)
+        {
+            return false;
+        }
+        dst[out++] = (char)c;
+    }
+    if (seg_len == 2 && seg_dots == 2)
+    {
+        return false;
+    }
+    dst[out] = '\0';
+    return true;
+}
+
 [[nodiscard]] static bool queue_simple_response(http_conn_t* conn,
                                                 int status_code,
                                                 const char* reason,
@@ -191,15 +291,18 @@ static void close_conn(http_conn_t* conn)
                                                 bool include_body,
                                                 bool keep_alive)
 {
+    const char* ver = response_http_version(&conn->req);
     const char* conn_hdr = keep_alive ? "keep-alive" : "close";
+    const char* allow_hdr = (status_code == 405) ? "Allow: GET, HEAD, POST\r\n" : "";
     if (!buf_append_fmt(&conn->write_buf,
-                        "HTTP/1.1 %d %s\r\n"
+                        "%s %d %s\r\n"
                         "Server: craft-reactor/1.0\r\n"
+                        "%s"
                         "Content-Type: %s\r\n"
                         "Content-Length: %zu\r\n"
                         "Connection: %s\r\n"
                         "\r\n",
-                        status_code, reason, content_type, body_len, conn_hdr))
+                        ver, status_code, reason, allow_hdr, content_type, body_len, conn_hdr))
     {
         return false;
     }
@@ -253,7 +356,23 @@ static void serve_static_file(http_conn_t* conn)
         return;
     }
 
-    const char* rel_path = (strcmp(req->path, "/") == 0) ? "/index.html" : req->path;
+    char decoded_path[HTTP_MAX_PATH_LEN];
+    const char* rel_path = nullptr;
+    if (strcmp(req->path, "/") == 0)
+    {
+        rel_path = "/index.html";
+    }
+    else
+    {
+        if (!percent_decode_once(req->path, decoded_path, sizeof(decoded_path)))
+        {
+            queue_error_response(conn, 403, "Forbidden", "403 Forbidden\n", false);
+            conn->close_after_write = true;
+            return;
+        }
+        rel_path = decoded_path;
+    }
+
     char candidate[STATIC_PATH_MAX];
     auto written = snprintf(candidate, sizeof(candidate), "%s%s", srv->doc_root, rel_path);
     if (written < 0 || (size_t)written >= sizeof(candidate))
@@ -303,15 +422,16 @@ static void serve_static_file(http_conn_t* conn)
     const char* mime = mime_type_for_path(resolved);
     free(resolved);
 
+    const char* ver = response_http_version(req);
     const char* conn_hdr = req->keep_alive ? "keep-alive" : "close";
     if (!buf_append_fmt(&conn->write_buf,
-                        "HTTP/1.1 200 OK\r\n"
+                        "%s 200 OK\r\n"
                         "Server: craft-reactor/1.0\r\n"
                         "Content-Type: %s\r\n"
                         "Content-Length: %zu\r\n"
                         "Connection: %s\r\n"
                         "\r\n",
-                        mime, file_size, conn_hdr))
+                        ver, mime, file_size, conn_hdr))
     {
         close(ffd);
         conn->close_after_write = true;
@@ -419,8 +539,9 @@ static void handle_request(http_conn_t* conn)
     serve_static_file(conn);
 }
 
-static void process_requests(http_conn_t* conn)
+[[nodiscard]] static bool process_requests(http_conn_t* conn)
 {
+    bool progressed = false;
     while (conn->file_fd < 0 && !conn->close_after_write && buf_readable(&conn->read_buf) > 0)
     {
         size_t consumed = 0;
@@ -434,9 +555,29 @@ static void process_requests(http_conn_t* conn)
         {
             break;
         }
+        progressed = true;
         if (res == HTTP_PARSE_ERROR)
         {
-            queue_error_response(conn, 400, "Bad Request", "400 Bad Request\n", false);
+            auto status = conn->parser.error_status;
+            if (status == 405)
+            {
+                queue_error_response(conn, 405, "Method Not Allowed",
+                                     "405 Method Not Allowed\n", false);
+            }
+            else if (status == 501)
+            {
+                queue_error_response(conn, 501, "Not Implemented",
+                                     "501 Not Implemented\n", false);
+            }
+            else if (status == 500)
+            {
+                queue_error_response(conn, 500, "Internal Server Error",
+                                     "500 Internal Server Error\n", false);
+            }
+            else
+            {
+                queue_error_response(conn, 400, "Bad Request", "400 Bad Request\n", false);
+            }
             conn->close_after_write = true;
             break;
         }
@@ -454,9 +595,10 @@ static void process_requests(http_conn_t* conn)
             break;
         }
     }
+    return progressed;
 }
 
-[[nodiscard]] static bool flush_write(http_conn_t* conn)
+[[nodiscard]] static bool flush_write(http_conn_t* conn, bool rearm_read)
 {
     auto srv = conn->server;
 
@@ -518,8 +660,9 @@ static void process_requests(http_conn_t* conn)
             }
             else
             {
-                // Underlying file shrunk before expected EOF.
+                // Underlying file shrunk before expected EOF; close to prevent framing desync.
                 conn->file_remaining = 0;
+                conn->close_after_write = true;
                 break;
             }
         }
@@ -538,7 +681,7 @@ static void process_requests(http_conn_t* conn)
         return false;
     }
 
-    if (has_pending != conn->want_write)
+    if (has_pending != conn->want_write || rearm_read)
     {
         uint32_t ev_mask = EPOLLIN | EPOLLET | EPOLLRDHUP | (has_pending ? EPOLLOUT : 0u);
         if (!el_mod_fd(srv->loop, conn->fd, ev_mask))
@@ -551,6 +694,45 @@ static void process_requests(http_conn_t* conn)
     return true;
 }
 
+[[nodiscard]] static bool drain_and_flush(http_conn_t* conn, bool rearm_read)
+{
+    bool need_rearm = rearm_read;
+    for (;;)
+    {
+        bool progressed = false;
+        if (conn->file_fd < 0 && !conn->close_after_write &&
+            buf_readable(&conn->read_buf) > 0)
+        {
+            progressed = process_requests(conn);
+        }
+
+        // Only close on peer EOF once no sendfile is active and no further request can be parsed.
+        if (conn->peer_eof && conn->file_fd < 0 && !conn->close_after_write &&
+            (buf_readable(&conn->read_buf) == 0 || !progressed))
+        {
+            conn->close_after_write = true;
+        }
+
+        bool had_file = (conn->file_fd >= 0);
+        if (!flush_write(conn, need_rearm))
+        {
+            return false;
+        }
+        need_rearm = false;
+
+        if (conn->file_fd < 0 && !conn->close_after_write &&
+            buf_readable(&conn->read_buf) > 0 &&
+            (progressed || had_file))
+        {
+            continue;
+        }
+        break;
+    }
+    return true;
+}
+
+static void on_listen_event(int lfd, uint32_t, void* user_data);
+
 static void on_conn_event(int, uint32_t events, void* user_data)
 {
     auto conn = (http_conn_t*)user_data;
@@ -558,16 +740,22 @@ static void on_conn_event(int, uint32_t events, void* user_data)
     {
         return;
     }
+    auto srv = conn->server;
 
     if ((events & EPOLLERR) != 0u)
     {
         close_conn(conn);
+        if (srv->accept_paused && !srv->destroying && srv->listen_fd >= 0)
+        {
+            on_listen_event(srv->listen_fd, EPOLLIN, srv);
+        }
         return;
     }
 
+    bool read_hit_budget = false;
     if ((events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP)) != 0u)
     {
-        bool peer_eof = false;
+        size_t read_this_tick = 0;
         uint8_t tmp[CONN_READ_CHUNK];
         for (;;)
         {
@@ -575,15 +763,26 @@ static void on_conn_event(int, uint32_t events, void* user_data)
             if (n > 0)
             {
                 conn_touch(conn);
-                if (!buf_append(&conn->read_buf, tmp, (size_t)n))
+                if (buf_readable(&conn->read_buf) + (size_t)n > CONN_MAX_READ_BUF ||
+                    !buf_append(&conn->read_buf, tmp, (size_t)n))
                 {
                     close_conn(conn);
+                    if (srv->accept_paused && !srv->destroying && srv->listen_fd >= 0)
+                    {
+                        on_listen_event(srv->listen_fd, EPOLLIN, srv);
+                    }
                     return;
+                }
+                read_this_tick += (size_t)n;
+                if (read_this_tick >= CONN_READ_BUDGET_PER_TICK)
+                {
+                    read_hit_budget = true;
+                    break;
                 }
             }
             else if (n == 0)
             {
-                peer_eof = true;
+                conn->peer_eof = true;
                 break;
             }
             else
@@ -597,41 +796,26 @@ static void on_conn_event(int, uint32_t events, void* user_data)
                     break;
                 }
                 close_conn(conn);
+                if (srv->accept_paused && !srv->destroying && srv->listen_fd >= 0)
+                {
+                    on_listen_event(srv->listen_fd, EPOLLIN, srv);
+                }
                 return;
             }
-        }
-
-        process_requests(conn);
-        if (!flush_write(conn))
-        {
-            return;
-        }
-
-        if (peer_eof)
-        {
-            bool has_pending = (buf_readable(&conn->write_buf) > 0) || (conn->file_fd >= 0);
-            if (!has_pending)
-            {
-                close_conn(conn);
-                return;
-            }
-            conn->close_after_write = true;
         }
     }
 
-    if ((events & EPOLLOUT) != 0u)
+    if ((events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP | EPOLLOUT)) != 0u)
     {
-        if (!flush_write(conn))
+        // Re-arm EPOLLET when stopping early on read budget so buffered socket bytes never stall.
+        bool rearm = read_hit_budget && !conn->peer_eof;
+        if (!drain_and_flush(conn, rearm))
         {
-            return;
-        }
-        if (conn->file_fd < 0 && !conn->close_after_write && buf_readable(&conn->read_buf) > 0)
-        {
-            process_requests(conn);
-            if (!flush_write(conn))
+            if (srv->accept_paused && !srv->destroying && srv->listen_fd >= 0)
             {
-                return;
+                on_listen_event(srv->listen_fd, EPOLLIN, srv);
             }
+            return;
         }
     }
 }
@@ -658,6 +842,13 @@ static void on_listen_event(int lfd, uint32_t, void* user_data)
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
+                srv->accept_paused = false;
+                break;
+            }
+            if (errno == EMFILE || errno == ENFILE)
+            {
+                // Under EPOLLET, remember to retry accepting once FDs are freed or on timer tick.
+                srv->accept_paused = true;
                 break;
             }
             if (errno == ECONNABORTED || errno == EPROTO)
@@ -737,9 +928,16 @@ static void on_idle_timer(void* user_data)
         close_conn(curr);
         curr = next;
     }
+
+    if (srv->accept_paused && !srv->destroying && srv->listen_fd >= 0)
+    {
+        on_listen_event(srv->listen_fd, EPOLLIN, srv);
+    }
 }
 
-[[nodiscard]] static int create_listen_socket(uint16_t port, uint16_t* out_bound_port)
+[[nodiscard]] static int create_listen_socket(const char* bind_addr,
+                                              uint16_t port,
+                                              uint16_t* out_bound_port)
 {
     auto lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (lfd < 0)
@@ -758,7 +956,19 @@ static void on_idle_timer(void* user_data)
 
     struct sockaddr_in addr = {};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind_addr != nullptr && bind_addr[0] != '\0')
+    {
+        if (inet_pton(AF_INET, bind_addr, &addr.sin_addr) != 1)
+        {
+            errno = EINVAL;
+            close(lfd);
+            return -1;
+        }
+    }
+    else
+    {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    }
     addr.sin_port = htons(port);
 
     if (bind(lfd, (struct sockaddr*)&addr, sizeof(addr)) < 0)
@@ -785,12 +995,6 @@ static void on_idle_timer(void* user_data)
 
 http_server_t* http_server_create(const http_server_config_t* cfg)
 {
-    // Ignore SIGPIPE so writing/sendfile to a peer-closed socket yields EPIPE instead of killing us.
-    struct sigaction sa = {};
-    sa.sa_handler = SIG_IGN;
-    sigemptyset(&sa.sa_mask);
-    sigaction(SIGPIPE, &sa, nullptr);
-
     auto srv = (http_server_t*)calloc(1, sizeof(http_server_t));
     if (srv == nullptr)
     {
@@ -834,7 +1038,8 @@ http_server_t* http_server_create(const http_server_config_t* cfg)
         return nullptr;
     }
 
-    srv->listen_fd = create_listen_socket(port, &srv->bound_port);
+    const char* bind_addr = (cfg != nullptr) ? cfg->bind_addr : nullptr;
+    srv->listen_fd = create_listen_socket(bind_addr, port, &srv->bound_port);
     if (srv->listen_fd < 0)
     {
         http_server_destroy(srv);
@@ -863,9 +1068,12 @@ void http_server_destroy(http_server_t* srv)
         return;
     }
 
-    while (srv->conn_head != nullptr)
+    srv->destroying = true;
+
+    http_conn_t* conn = nullptr;
+    while ((conn = srv->conn_head) != nullptr)
     {
-        close_conn(srv->conn_head);
+        close_conn(conn);
     }
 
     if (srv->listen_fd >= 0)

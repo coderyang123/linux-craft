@@ -20,7 +20,7 @@
 
 | 文件                 | 用途说明                                                                                                                                      | 链接                                                                          |
 |:---------------------|:----------------------------------------------------------------------------------------------------------------------------------------------|:------------------------------------------------------------------------------|
-| **系统巡检脚本**     | 解析 `/proc/cpuinfo`、`/proc/meminfo`、`/proc/loadavg`、磁盘 Inode 与 Top 5 进程，输出结构化 Markdown 报告                                    | [sys_inspect.sh](../../labs/lab01_sys_inspect/sys_inspect.sh)                 |
+| **系统巡检脚本**     | 解析 `/proc/cpuinfo`、`/proc/meminfo`、`/proc/loadavg`、磁盘 Inode 与 Top 5 进程，输出结构化 Markdown 报告（支持 `-o <path>` 指定输出路径）   | [sys_inspect.sh](../../labs/lab01_sys_inspect/sys_inspect.sh)                 |
 | **C23 环境自检脚本** | 一键检测 WSL2/原生 Linux 内核、GCC/Clang 纯净 C23 编译能力、CMake (>= 3.25)、Ninja/Make、GDB/`clang-tidy-19`/Valgrind，并给出缺失工具安装指引 | [env_bootstrap_check.sh](../../labs/lab01_sys_inspect/env_bootstrap_check.sh) |
 | **实战排错手册**     | 亲手复现未定义变量灾难与管道假成功故障，验证防御性编程开关                                                                                    | [debug_exercise.md](../../labs/lab01_sys_inspect/debug_exercise.md)           |
 
@@ -29,9 +29,9 @@
 ## 快速上手指令
 
 ```bash
-# 1. 运行系统巡检脚本并查看报告
+# 1. 运行系统巡检脚本并查看报告（可用 -o /tmp/report.md 指定路径）
 chmod +x labs/lab01_sys_inspect/sys_inspect.sh
-./labs/lab01_sys_inspect/sys_inspect.sh
+./labs/lab01_sys_inspect/sys_inspect.sh -o /tmp/sys_report.md
 
 # 2. 运行 Modern C23 开发环境与工具链自检
 chmod +x labs/lab01_sys_inspect/env_bootstrap_check.sh
@@ -52,4 +52,4 @@ chmod +x labs/lab01_sys_inspect/env_bootstrap_check.sh
 ---
 
 **返回总览**：[Linux-Craft 课程主页](../../README.md) ·
-**下一阶段**：[阶段二：Modern C23 核心语言、ELF 二进制剖析与构建系统](../stage02_build/README.md)
+**下一阶段**：[阶段二：C 底层心智、Modern C23、ELF 二进制与构建系统](../stage02_build/README.md)

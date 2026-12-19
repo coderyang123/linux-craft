@@ -1,8 +1,8 @@
 # 阶段七实战排错演练：高并发网络编程 3 大经典生产事故复现与排查
 
-> **实验目标**：亲手复现并诊断 Linux `epoll` 网络服务器中最致命的 3 类线上故障—— **`SIGPIPE` 静默崩溃**、 **`EPOLLET`
-边缘触发饥饿（数据卡死）**、以及 **`CLOSE_WAIT` 文件描述符泄漏与 `TIME_WAIT` 风暴**，熟练运用 `strace`、`ss` 与
-> `/proc/<pid>/fd` 定位内核级网络状态异常。
+> **实验目标**：亲手复现并诊断 Linux `epoll` 网络服务器中最致命的 3 类线上故障——**`SIGPIPE` 静默崩溃**、**`EPOLLET`
+> 边缘触发饥饿（数据卡死）**、以及
+> **`CLOSE_WAIT` 文件描述符泄漏与 `TIME_WAIT` 风暴**，熟练运用 `strace`、`ss` 与 `/proc/<pid>/fd` 定位内核级网络状态异常。
 
 ---
 
@@ -19,8 +19,9 @@
 
 ### 复现步骤
 
-1. 在 `labs/lab07_reactor_http/src/http_server.c` 中，临时注释掉 `http_server_create()` 里忽略 `SIGPIPE` 的代码，并将
-   `flush_write()` 中的 `MSG_NOSIGNAL` 暂时改为 `0`（仅作故障演练，演练后务必恢复！）。
+1. 在 `labs/lab07_reactor_http/src/main.c` 中，临时注释掉 `main()` 里忽略 `SIGPIPE` 的代码（本库把 `SIGPIPE`
+   策略交由调用方进程控制），并在 `labs/lab07_reactor_http/src/http_server.c` 中将
+   `flush_write()` 的 `MSG_NOSIGNAL` 暂时改为 `0`（仅作故障演练，演练后务必恢复！）。
 2. 准备一个 10 MiB 测试文件并在仓库根目录重新编译启动服务：
    ```bash
    cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
@@ -50,9 +51,9 @@
       `+++ killed by SIGPIPE +++`！
     - 服务端终端的 `echo $?` 输出 **`141`**。
 
-### 生产级修复验证
+### 工程修复验证
 
-恢复 `http_server_create()` 中的防御代码（以及 `send` 的 `MSG_NOSIGNAL` 标志）：
+恢复 `main.c` 中的防御代码（以及 `http_server.c` 中 `send` 的 `MSG_NOSIGNAL` 标志）：
 
 ```c
 struct sigaction sa = {};
@@ -62,7 +63,8 @@ sigaction(SIGPIPE, &sa, nullptr);
 ```
 
 > **关键点**：`send()` 虽可通过 `MSG_NOSIGNAL` 屏蔽单次调用的 `SIGPIPE`，但 **`sendfile()` 没有 `flags` 参数**
-> ！因此必须在进程初始化阶段通过 `sigaction(SIGPIPE, SIG_IGN)` 全局忽略 `SIGPIPE`，随后在 `send()` / `sendfile()` 返回 `-1`
+> ！因此必须在进程初始化阶段通过 `sigaction(SIGPIPE, SIG_IGN)` 全局忽略 `SIGPIPE`，随后在 `send()` / `sendfile()` 返回
+> `-1`
 > 且 `errno == EPIPE` 时优雅调用 `close_conn(conn)` 回收连接。
 
 ---
@@ -130,7 +132,8 @@ sigaction(SIGPIPE, &sa, nullptr);
 3. 立即在终端用 `ss` 观测内核 TCP 状态表：
    ```bash
    ss -tan state time-wait '( sport = :8080 or dport = :8080 )' | head -n 20
-   ss -tan state time-wait '( sport = :8080 )' | wc -l
+   # 加 -H 去掉表头，避免统计行数多出 1
+   ss -Htan state time-wait '( sport = :8080 )' | wc -l
    ```
    **分析**：因为是服务端发送响应后根据 `Connection: close` 主动 `close(fd)` 发出 `FIN`，大量 `sport = :8080` 套接字处于
    `TIME_WAIT`。开启 HTTP Keep-Alive 复用长连接即可将 `TIME_WAIT` 数量降至接近 0！
@@ -141,7 +144,8 @@ sigaction(SIGPIPE, &sa, nullptr);
 `CLOSE_WAIT` 状态，持续占用文件描述符，最终触发 `EMFILE (Too many open files)` 导致服务彻底不可用！
 
 1. 在 `on_conn_event()` 中临时注释掉 `peer_eof` 分支里的 `close_conn(conn);`（仅作演练，完毕后务必还原）。
-2. 重新编译启动服务，客户端发完 50 次短连接后主动关闭：
+2. 重新编译启动服务（提示：默认 `--timeout` 为 **30 秒**，请在第 3 步立刻观测，或显式传 `--timeout 120`
+   延长观察窗口，避免空闲定时器提前回收连接！），客户端发完 50 次短连接后主动关闭：
    ```bash
    for i in $(seq 1 50); do
        python3 -c '
@@ -176,12 +180,59 @@ sigaction(SIGPIPE, &sa, nullptr);
 1. **半连接队列与全连接队列**：当服务端来不及调用 `accept4()` 导致全连接队列（Accept Queue）溢满时，Linux 内核（默认
    `tcp_abort_on_overflow = 0`）会对客户端第三次握手的 `ACK` 采取什么动作？如何在不抓包的情况下通过 `ss -lnt` 和
    `nstat -az TcpExtListenOverflows` 确认队列溢出？
-2. **边缘触发的本质**：为什么在 `EPOLLET` 模式下注册 `listen_fd` 和客户端连接 `conn->fd`（`cfd`）时， **必须**搭配
+
+   <details><summary>参考提示 / 答案</summary>
+
+   内核会**直接丢弃客户端发来的第三次 `ACK`**，连接停留在半连接队列，随后服务端按指数退避重传 `SYN+ACK`（导致客户端建连延迟跳至
+   1s/3s/7s）。通过 `ss -lnt '( sport = :8080 )'` 可对比 `Recv-Q`（当前全连接队列积压数）是否逼近或达到 `Send-Q`（
+   `min(backlog, somaxconn)`）；通过 `nstat -az TcpExtListenOverflows` 若观测到计数持续增长，即可确定发生了全连接队列溢出。
+
+   </details>
+
+2. **边缘触发的本质**：为什么在 `EPOLLET` 模式下注册 `listen_fd` 和客户端连接 `conn->fd`（`cfd`）时，**必须**搭配
    `SOCK_NONBLOCK`？如果忘了设置非阻塞，在 `for (;;)` 循环调用 `recv()` 或 `accept4()` 会发生什么灾难性后果？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   `EPOLLET` 要求每次就绪事件都必须循环读/接到内核缓冲区彻底排空（返回 `EAGAIN`/`EWOULDBLOCK`）为止。如果忘记设置
+   `SOCK_NONBLOCK`，当最后一次循环正好把缓冲区读空后，**再下一次 `recv()` 或 `accept4()` 就会直接阻塞当前唯一的 Reactor
+   事件循环线程**，导致整个服务器所有其他连接全部假死，直到那个恰巧沉默的客户端发来新字节或断开为止！
+
+   </details>
+
 3. **`EPOLLOUT` 动态开关**：为什么在 `http_server.c` 中新建连接时只监听 `EPOLLIN | EPOLLET | EPOLLRDHUP`，而只在 `send()`/
    `sendfile()` 触发 `EAGAIN` 时才通过 `el_mod_fd` 挂载 `EPOLLOUT`，写空后又立即摘除？
-4. **零拷贝与 HTTP 流水线（Pipelining）**：在 `process_requests()` 中，为什么循环条件特意加入了 `conn->file_fd < 0`
-   ？如果去掉该条件，当同一个 TCP 连接上连续发来两个请求（第一个请求大静态文件，第二个请求 `/health`）时，客户端收到的响应字节流会出现什么错乱？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   绝大多数时间内 TCP 内核发送缓冲区都是空闲可写的。若新建连接就挂载 `EPOLLOUT`（尤其在 LT
+   或频繁状态变更下），会产生大量毫无意义的“可写就绪”唤醒；同时对于中小响应，先乐观直写 `send()` 一次即可发完，连一次
+   `epoll_ctl(EPOLL_CTL_MOD)` 系统调用都能省掉。仅当遇到 `EAGAIN`（背压）时才临时注册 `EPOLLOUT`
+   等待窗口腾出，写空后立刻摘除，既实现精准背压又避免额外系统调用与空转。
+
+   </details>
+
+4. **零拷贝与 HTTP 流水线（Pipelining）**：在 `process_requests()` 中，为什么循环条件特意加入了 `conn->file_fd < 0`？
+   如果去掉该条件，当同一个 TCP 连接上连续发来两个请求（第一个请求大静态文件，第二个请求 `/health`）时，客户端收到的响应字节流会出现什么错乱？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   大静态文件响应体还在通过 `sendfile()` 异步分块续传中（`conn->file_fd >= 0`）；若不等它发完就继续解析并调用
+   `process_requests()` 处理第二个 `/health` 请求，就会把第二个请求的响应头/响应体提前追加进 `conn->write_buf`。由于
+   `flush_write()` 必须先排空 `write_buf` 再调用 `sendfile()`，结果会把 `/health` 响应
+   **硬生生插到第一个大文件的二进制字节流中间**，造成彻底的 HTTP 响应帧错乱与数据损坏！
+
+   </details>
+
 5. **世代号（Generation）防 ABA 复用**：在 `event_loop.c` 中，为什么我们在 `ev.data.u64` 中同时编码了 `fd` 和 `gen`
    （世代号），而不是直接把 `http_conn_t *` 指针放进 `ev.data.ptr`？设想同一批 `epoll_wait` 返回中 `events[0]` 是 `timerfd`
    （关闭了超时连接 `fd=8`），而 `events[1]` 正好是 `fd=8` 的事件，直接存指针会发生什么？
+
+   <details><summary>参考提示 / 答案</summary>
+
+   直接存 `ev.data.ptr` 时，`events[0]` 的 `timerfd` 回调会执行 `close(8)` 并 `free(conn8)`；紧接着同批派发 `events[1]`
+   时，拿到的仍然是悬垂野指针 `conn8`，直接触发 **Use-After-Free 段错误或静默内存破坏**（甚至即使 `fd=8`
+   立刻被新连接复用并重新分配了相同地址，旧事件也会串话到新连接上）。编码 `(gen << 32) | fd` 后，每次关闭 `el_del_fd()` 都递增
+   `slots[fd].gen++`，派发 `events[1]` 时世代号失配即可安全跳过，彻底根除悬挂指针与 ABA 串话。
+
+   </details>

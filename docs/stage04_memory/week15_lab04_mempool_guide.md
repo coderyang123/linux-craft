@@ -29,7 +29,7 @@ static uint64_t monotonic_ns() {
 
 ### 1.2 陷阱二：缺少 Warm-up 预热导致冷缺页污染数据
 
-- 匿名 `mmap` 映射出新 Slab 后，首轮写入会触发大量次缺页异常（`minflt`），每次耗时数微秒，远高于稳态下 O (1) 空闲链表弹栈的数纳秒。
+- 匿名 `mmap` 映射出新 Slab 后，首轮写入会触发大量次缺页异常（`minflt`），每次耗时数微秒，远高于稳态下 O(1) 空闲链表弹栈的数纳秒。
 - 在 `tests/test_mempool.c` 中，我们对 `craft_mempool` 和 `glibc malloc` **均先执行 20 轮预热（
   `BENCH_WARMUP_ROUNDS = 20`）**，让 Slab 页表、CPU 分支预测器与 L1/L2 Cache 进入稳态后，再正式计时 200 轮（每轮批量申请再释放
   `2'048` 个对象，共 `409'600` 次配对操作）。
@@ -84,16 +84,16 @@ labs/lab04_mempool/
 
 ### 2.1 头文件与核心 API 契约（`include/mempool.h`）
 
-| API                                            | 核心职责与不变量                                                                                                    |
-|:-----------------------------------------------|:--------------------------------------------------------------------------------------------------------------------|
-| `craft_mempool_create(bool enable_guard)`      | 通过匿名 `mmap` 初始化控制块与 9 个尺寸类缓存；`[[nodiscard]]` 强制调用方判空                                       |
-| `craft_mempool_alloc(pool, size)`              | `<= 4'096 B` 走 Slab O(1) 路径；`> 4'096 B` 走直通 `mmap` 路径；所有返回指针严格 `alignof(max_align_t)` 对齐        |
-| `craft_mempool_calloc(pool, nmemb, size)`      | 先校验 `size > SIZE_MAX / nmemb` 防乘法溢出，再仅清零 `nmemb * size` 字节（精准保护紧贴其后的红区金丝雀！）         |
-| `craft_mempool_free(pool, ptr)`                | 严格 O(1) 归还；校验魔数、状态机防 Double-Free、校验红区金丝雀防溢出；`ptr == nullptr` 安全无操作                   |
-| `craft_mempool_shrink(pool)`                   | 遍历所有尺寸类的 `empty` 链表批量 `munmap`，返回精确归还给操作系统的字节数                                          |
-| `craft_mempool_stats(pool)`                    | 返回 `total_slabs`、`active_allocs`、`total_bytes_mapped`、`bytes_in_use`、`large_allocs`、`peak_bytes_in_use` 快照 |
-| `craft_mempool_set_err_handler(pool, handler)` | 注册或重置内存违例回调函数（传 `nullptr` 恢复默认打印诊断并 `abort()`，供单元测试验证拦截逻辑）                     |
-| `craft_mempool_destroy(pool)`                  | 无条件 `munmap` 全部 Slab、全部大块以及控制块自身，彻底零泄漏                                                       |
+| API                                            | 核心职责与不变量                                                                                                                                                                                                   |
+|:-----------------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `craft_mempool_create(bool enable_guard)`      | 通过匿名 `mmap` 初始化单线程控制块与 9 个尺寸类缓存（非线程安全）；`[[nodiscard]]` 强制调用方判空                                                                                                                  |
+| `craft_mempool_alloc(pool, size)`              | `<= 4'096 B` 走 Slab O(1) 路径（守卫模式下校验 `8..class_size-1` 字节 `0xFE` 毒药，异常报 `CRAFT_MEMPOOL_ERR_UAF_POISON_CORRUPTED`）；`> 4'096 B` 走直通 `mmap` 路径；所有返回指针严格 `alignof(max_align_t)` 对齐 |
+| `craft_mempool_calloc(pool, nmemb, size)`      | 先校验 `size > SIZE_MAX / nmemb` 防乘法溢出，再仅清零 `nmemb * size` 字节（精准保护紧贴其后的红区金丝雀！）                                                                                                        |
+| `craft_mempool_free(pool, ptr)`                | 严格 O(1) 归还；校验魔数、状态机防 Double-Free、校验红区金丝雀防溢出（自定义回调返回时将受损槽位隔离 Quarantine）；`ptr == nullptr` 安全无操作                                                                     |
+| `craft_mempool_shrink(pool)`                   | 遍历所有尺寸类的 `empty` 链表批量 `munmap`，返回精确归还给操作系统的字节数                                                                                                                                         |
+| `craft_mempool_stats(pool)`                    | 返回 `total_slabs`、`active_allocs`、`total_bytes_mapped`、`bytes_in_use`、`large_allocs`、`peak_bytes_in_use` 快照                                                                                                |
+| `craft_mempool_set_err_handler(pool, handler)` | 注册或重置内存违例回调函数（传 `nullptr` 恢复默认打印诊断并 `abort()`，供单元测试验证拦截逻辑）                                                                                                                    |
+| `craft_mempool_destroy(pool)`                  | 无条件 `munmap` 全部 Slab、全部大块以及控制块自身，彻底零泄漏                                                                                                                                                      |
 
 ### 2.2 本实验重点展示的 Modern C23 工程特性
 
@@ -114,24 +114,24 @@ labs/lab04_mempool/
 
 ```bash
 # 1. 仓库根目录 Debug 模式（带调试符号，产物位于 build/bin/test_mempool 与 build/lib/libcraft_mempool.a）
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14
 cmake --build build --target test_mempool -j
 ctest --test-dir build -R lab04_mempool_test --output-on-failure
 
-# 2. 仓库根目录 Release 模式（-O3 优化，用于真实性能基准对比！）
-cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
+# 2. 仓库根目录 Release 模式（-O3 优化；基准测试门控在 --bench 与 -DCRAFT_BENCHMARKS=ON 之后！）
+cmake -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-14 -DCRAFT_BENCHMARKS=ON
 cmake --build build-release --target test_mempool -j
-./build-release/bin/test_mempool
+ctest --test-dir build-release -R lab04_mempool_bench --output-on-failure -V
+# 或直接运行：./build-release/bin/test_mempool --bench
 
 # 3. 开启 ASan + UBSan 严格验证
-cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCRAFT_ENABLE_ASAN=ON
+cmake -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14 -DCRAFT_ENABLE_ASAN=ON
 cmake --build build-asan --target test_mempool -j
 ctest --test-dir build-asan -R lab04_mempool_test --output-on-failure
 ```
 
 > 若希望仅针对 `lab04_mempool` 独立构建，也可在仓库根目录执行
->
-`cmake -S labs/lab04_mempool -B build-lab04 -DCMAKE_BUILD_TYPE=Release && cmake --build build-lab04 -j && ./build-lab04/test_mempool`。
+> `cmake -S labs/lab04_mempool -B build-lab04 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc-14 && cmake --build build-lab04 -j && ./build-lab04/test_mempool --bench`。
 
 > [!WARNING]
 > **切勿在 Debug (`-O0`) 模式下对比性能基准！** 未开启优化时，函数调用与局部变量读写未内联，无法反映 `craft_mempool` 与
@@ -139,16 +139,16 @@ ctest --test-dir build-asan -R lab04_mempool_test --output-on-failure
 
 ### 3.2 8 组单元测试覆盖清单
 
-| 测试函数                                | 验证的核心不变量                                                                                                |
-|:----------------------------------------|:----------------------------------------------------------------------------------------------------------------|
-| `test_null_and_edge_cases()`            | `nullptr` 安全防御、0 字节分配对齐与释放、`calloc`/`alloc` 的 `SIZE_MAX` 整数溢出拦截                           |
-| `test_all_size_classes()`               | 覆盖全部 9 个尺寸类的边界值（`1, 15, 16, 17, ..., 4095, 4096`），同时校验无守卫与守卫双模式数据无相互覆盖       |
-| `test_alignment()`                      | 遍历 `0..8192` 步长 13 字节，断言每个指针满足 `(uintptr_t)p % alignof(max_align_t) == 0`                        |
-| `test_calloc_zeroing()`                 | 先涂脏槽位再释放，利用 LIFO 复用到同一槽位验证 `calloc` 彻底清零且不破坏红区金丝雀                              |
-| `test_large_allocations()`              | 验证 `4'097 B` ~ `1 MiB` 大块直通 `mmap` 的读写完整性及 `large_allocs`/`total_bytes_mapped` 精准归零            |
-| `test_multi_slab_and_shrink()`          | 4096B 桶连续申请 50 个对象强制分裂出 4 个 Slab（3 满 + 1 半满），全部释放后验证 `shrink()` 精确回收全部映射字节 |
-| `test_stress_shuffle()`                 | 确定性 `xorshift64` 伪随机执行 `40'000` 次小块+大块混合乱序申请/校验/释放与周期 `shrink()`                      |
-| `test_guard_double_free_and_overflow()` | 注册测试拦截回调，验证 20B 的 1 字节越界、64B 边界越界、5000B 大块越界与 Double-Free 100% 捕获                  |
+| 测试函数                                | 验证的核心不变量                                                                                                                                                                           |
+|:----------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `test_null_and_edge_cases()`            | `nullptr` 安全防御、0 字节分配对齐与释放、`calloc`/`alloc` 的 `SIZE_MAX` 整数溢出拦截                                                                                                      |
+| `test_all_size_classes()`               | 覆盖全部 9 个尺寸类的边界值（`1, 15, 16, 17, ..., 4095, 4096`），同时校验无守卫与守卫双模式数据无相互覆盖                                                                                  |
+| `test_alignment()`                      | 遍历 `0..8192` 步长 13 字节，断言每个指针满足 `(uintptr_t)p % alignof(max_align_t) == 0`                                                                                                   |
+| `test_calloc_zeroing()`                 | 先涂脏槽位再释放，利用 LIFO 复用到同一槽位验证 `calloc` 彻底清零且不破坏红区金丝雀                                                                                                         |
+| `test_large_allocations()`              | 验证 `4'097 B` ~ `1 MiB` 大块直通 `mmap` 的读写完整性及 `large_allocs`/`total_bytes_mapped` 精准归零                                                                                       |
+| `test_multi_slab_and_shrink()`          | 4096B 桶连续申请 50 个对象强制分裂出 4 个 Slab（3 满 + 1 半满），全部释放后验证 `shrink()` 精确回收全部映射字节                                                                            |
+| `test_stress_shuffle()`                 | 确定性 `xorshift64` 伪随机执行 `40'000` 次小块+大块混合乱序申请/校验/释放与周期 `shrink()`                                                                                                 |
+| `test_guard_double_free_and_overflow()` | 注册测试拦截回调，验证 20B/64B 越界与 5000B 大块越界、Double-Free、受损槽位隔离（Quarantine）以及 `8..class_size-1` 字节 UAF 毒药篡改（`CRAFT_MEMPOOL_ERR_UAF_POISON_CORRUPTED`）100% 捕获 |
 
 ---
 

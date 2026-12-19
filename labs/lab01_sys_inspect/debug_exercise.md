@@ -17,9 +17,9 @@ TARGET_CACHE_DIR=$TEMP_PATH/build_cache
 rm -rf $TARGET_CACHE_DIR/*
 ```
 
-如果环境变量 `TEMP_PATH` 没有被设置（未定义），变量替换结果将是：
-`TARGET_CACHE_DIR=/build_cache` 或直接为空！如果写成 `rm -rf $TARGET_CACHE_DIR/` 且变量为空，直接执行的就是 `rm -rf /`
-，瞬间清空根目录！
+如果环境变量 `TEMP_PATH` 没有被设置（未定义），`$TEMP_PATH/build_cache` 会被替换成 **`/build_cache`**
+（不会变成空字符串，但同样指向了根目录下的非预期路径！）。而如果脚本直接写成 `rm -rf $TEMP_PATH/*` 或
+`rm -rf $TARGET_CACHE_DIR/` 且变量为空，展开结果就会变成 `rm -rf /*` 或 `rm -rf /`，造成灾难性误删！
 
 ### 演练步骤
 
@@ -71,24 +71,57 @@ bash -c 'set -o pipefail; cat /proc/non_existent_file 2>/dev/null | grep "key" |
 
 ---
 
-## 实验 3：`sys_inspect.sh` 脚本验证与排错
+## 实验 3：定位并修复未加引号路径与缺失 `set -euo pipefail` 故障 + `sys_inspect.sh` 验证
 
-### 验证任务清单
+### 故障复现（含空格路径 + 吞错）
 
-1. 授予执行权限：
-   ```bash
-   chmod +x labs/lab01_sys_inspect/sys_inspect.sh
-   ```
-2. 执行脚本并观测输出：
-   ```bash
-   ./labs/lab01_sys_inspect/sys_inspect.sh
-   ```
-3. 检查生成的 Markdown 报告文件内容：
-   ```bash
-   cat labs/lab01_sys_inspect/report_*.md
-   ```
+编写一个有缺陷的模拟巡检脚本 `/tmp/buggy_inspect.sh`（故意漏掉 `set -euo pipefail` 且未给变量加双引号）：
+
+```bash
+mkdir -p "/tmp/my report dir"
+cat <<'EOF' > /tmp/buggy_inspect.sh
+#!/usr/bin/env bash
+OUT_DIR=$1
+echo "ok" > $OUT_DIR/report.md   # BUG 1: 未加引号，遇到空格会被拆成多个参数！
+cat /proc/does_not_exist | grep Mem > /dev/null  # BUG 2: 缺少 set -o pipefail，失败被静默吞掉！
+echo "脚本虚假成功退出!"
+EOF
+chmod +x /tmp/buggy_inspect.sh
+/tmp/buggy_inspect.sh "/tmp/my report dir"
+echo "Exit Code: $?"
+```
+
+**修复与验证**：
+
+1. 加上 `set -euo pipefail` 与变量双引号 `OUT_DIR="$1"`、`echo "ok" > "${OUT_DIR}/report.md"`，再次运行即可在参数缺失或管道失败时立即报错退出。
+2. 对照阅读并使用 `labs/lab01_sys_inspect/sys_inspect.sh`（已内置 `set -euo pipefail`、`trap cleanup EXIT` 以及
+   `-o <path>` 输出选项）：
+
+```bash
+chmod +x labs/lab01_sys_inspect/sys_inspect.sh
+./labs/lab01_sys_inspect/sys_inspect.sh -o /tmp/sys_report.md
+cat /tmp/sys_report.md
+```
+
+### 清理实验产物
+
+```bash
+rm -rf /tmp/buggy_inspect.sh "/tmp/my report dir" /tmp/sys_report.md labs/lab01_sys_inspect/report_*.md
+```
 
 ### 课后思考与自测
 
 1. 为什么读取可用内存时，应该看 `MemAvailable` 而非 `MemFree`？两者在包含 Page Cache 时的物理意义有何不同？
 2. 如果你在 `/proc/loadavg` 中看到 15 分钟负载是 8.5，而你的 CPU 是 4 核，说明系统处于什么状态？
+
+<details>
+<summary>参考提示 / 答案</summary>
+
+1. `MemFree` 只统计完全空闲的物理页；而 Linux 会主动用空闲内存充当 Page Cache / Buffers / 可回收 Slab 缓存加速文件
+   I/O，这些内存在应用需要时可被内核立即回收。`MemAvailable` 是内核估算的不触发 Swap 即可立即可用的真实物理内存（含
+   `MemFree` 与大部分可回收缓存），因此监控真实可用余量必须看 `MemAvailable`。
+2. Linux 平均负载（Load Average）统计的是单位时间内处于 **`R`（可运行/排队等待 CPU）** 与 **`D`（不可中断睡眠，通常是等待磁盘/块
+   I/O）** 状态的平均任务数。4 核 CPU 的 15 分钟负载持续为 8.5（约为核数的 2.1 倍），说明系统长期处于**过载饱和**状态，需进一步排查
+   `vmstat`/`iostat`/`pidstat` 判断瓶颈是 CPU 争抢还是 I/O 等待。
+
+</details>

@@ -15,6 +15,8 @@
 
 static constexpr long DEFAULT_INTERVAL_SEC = 5;
 static constexpr long MAX_INTERVAL_SEC = 3'600;
+static constexpr long SLEEP_SLICE_MS = 100;
+static constexpr long NS_PER_MS = 1'000'000L;
 static constexpr size_t TIME_BUF_SIZE = 32;
 static constexpr size_t LOG_MSG_BUF_SIZE = 256;
 
@@ -101,6 +103,12 @@ int main(int argc, char* argv[])
             break;
         case 'i':
             {
+                if (optarg == nullptr || optarg[0] < '0' || optarg[0] > '9')
+                {
+                    (void)fprintf(stderr, "Invalid --interval value: '%s'\n",
+                                  optarg != nullptr ? optarg : "");
+                    return EXIT_FAILURE;
+                }
                 char* end = nullptr;
                 errno = 0;
                 auto parsed = strtol(optarg, &end, 10);
@@ -181,11 +189,13 @@ int main(int argc, char* argv[])
 
     uint64_t reload_generation = 1;
     uint64_t heartbeat_count = 0;
+    bool pending_reload = false;
 
     while (!craft_daemon_should_stop())
     {
-        if (craft_daemon_consume_reload())
+        if (pending_reload || craft_daemon_consume_reload())
         {
+            pending_reload = false;
             ++reload_generation;
             (void)snprintf(
                 msg,
@@ -206,11 +216,28 @@ int main(int argc, char* argv[])
         );
         log_line(log_stream, "INFO", msg);
 
-        struct timespec req = {.tv_sec = interval_sec, .tv_nsec = 0};
-        if (nanosleep(&req, nullptr) != 0 && errno == EINTR)
+        // Sleep in 100 ms slices so SIGTERM/SIGHUP is noticed promptly even for long intervals.
+        const long total_slices = interval_sec * (1'000L / SLEEP_SLICE_MS);
+        for (long s = 0; s < total_slices; ++s)
         {
-            // Wake immediately to inspect pending SIGHUP or SIGTERM flags.
-            continue;
+            if (craft_daemon_should_stop())
+            {
+                break;
+            }
+            if (craft_daemon_consume_reload())
+            {
+                pending_reload = true;
+                break;
+            }
+            struct timespec req = {.tv_sec = 0, .tv_nsec = SLEEP_SLICE_MS * NS_PER_MS};
+            if (nanosleep(&req, nullptr) != 0 && errno == EINTR)
+            {
+                if (craft_daemon_consume_reload())
+                {
+                    pending_reload = true;
+                }
+                break;
+            }
         }
     }
 

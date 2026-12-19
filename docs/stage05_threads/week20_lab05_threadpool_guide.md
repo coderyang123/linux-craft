@@ -17,7 +17,7 @@ labs/lab05_threadpool/
 │   ├── deque.c              # push_bottom / pop_bottom / steal_top 内存序核心实现
 │   └── threadpool.c         # 调度循环、全局队列回退、Dekker 休眠唤醒、Future 引用计数与停机
 ├── tests/
-│   └── test_threadpool.c    # 6 组覆盖正确性、并发窃取与生命周期的自动化测试
+│   └── test_threadpool.c    # 11 组覆盖正确性、堆载荷可见性、并发窃取、TLS 隔离与停机竞态的自动化测试
 └── debug_exercise.md        # 3 项动手排错与压测实验（TSan / GDB 死锁 / 伪共享）
 ```
 
@@ -27,8 +27,8 @@ labs/lab05_threadpool/
 
 ### 2.1 `include/deque.h` & `src/deque.c`：无锁双端队列基石
 
-1. **编译期布局自检**：使用六条单参数 `static_assert`（两条容量约束 + 四条结构体布局断言）强制验证容量为 2 的幂次且 `>= 2`
-   、整体 64 字节对齐，以及 `top`、`bottom`、`buffer` 三者严格处于不同缓存行，从根源杜绝因结构体调整悄然引入伪共享。
+1. **编译期布局自检**：使用六条单参数 `static_assert`（两条容量约束 + 四条结构体布局断言）强制验证容量为 2 的幂次且 `>= 2`、
+   整体 64 字节对齐，以及 `top`、`bottom`、`buffer` 三者严格处于不同缓存行，从根源杜绝因结构体调整悄然引入伪共享。
 2. **空队列零栅栏快路径**：`ws_deque_pop_bottom()` 在修改 `bottom` 之前先做一次 `relaxed` 检查
    `if (b <= t_hint) return false;`，避免工作线程在轮询空队列时白白触发昂贵的 `seq_cst` 全内存栅栏，并确保 `bottom` 永不为负。
 3. **严格三态窃取返回值**：`enum ws_steal_status : uint8_t` 明确区分 `WS_STEAL_EMPTY`（队列真为空，立刻切下一个受害者）与
@@ -45,19 +45,29 @@ labs/lab05_threadpool/
     - 第 1 级：本地 Chase-Lev 队列 LIFO `ws_deque_pop_bottom()`（零锁、最佳缓存局部性）。
     - 第 2 级：全局 MPMC 回退队列 FIFO `global_queue_pop()`（消化外部请求与本地溢出任务）。
     - 第 3 级：基于每线程独立 `xorshift64` 随机起点的跨核窃取 `try_steal_from_peers()`。
-4. **嵌套锁零存在**：全库三类互斥锁（`global_mutex`、`park_mutex`、`future->mutex`）在任意代码路径上 **绝不嵌套持有**，且所有任务回调
-   `task->fn(task->arg)` 均在 **无锁状态**下执行，从结构上根除死锁。
+4. **嵌套锁零存在**：全库三类互斥锁（`global_mutex`、`park_mutex`、`future->mutex`）在任意代码路径上**绝不嵌套持有**，且所有任务回调
+   `task->fn(task->arg)` 均在**无锁状态**下执行，从结构上根除死锁。
+5. **溢出安全与停机门控**：使用 C23 `<stdckdint.h>` 的 `ckd_mul` 防护 Worker 数组分配乘法溢出；提供独立的
+   `craft_tp_shutdown()` 并通过
+   `active_submitters` Dekker `seq_cst` 门控协调并发 `submit*()` 与停机（调用方仍须保证不在 `craft_tp_destroy()` 释放
+   `tp` 后继续提交）；
+   `queued_tasks` 在推入任务**前**递增，杜绝并发窃取引发瞬时负计数。
 
-### 2.3 `tests/test_threadpool.c`：6 项全维度验证用例
+### 2.3 `tests/test_threadpool.c`：11 项全维度验证用例
 
-| 测试用例                            | 验证目标                                                    | 覆盖关键机制                                      |
-|:------------------------------------|:------------------------------------------------------------|:--------------------------------------------------|
-| `test_deque_single_thread`          | 边界容量、LIFO 弹出与 FIFO 窃取顺序                         | `WS_DEQUE_CAPACITY` 满队列拒绝与顺序语义          |
-| `test_deque_multi_thief_stress`     | 1 拥有者 + 4 窃取者并发处理 `50'000` 元素                   | 验证每个元素**恰好被消费 1 次**（0 丢失、0 重复） |
-| `test_threadpool_parallel_sum`      | 并发提交 `10'000` 个累加任务并校验精确总和                  | 全局队列注入、并发唤醒与 `craft_tp_wait_idle()`   |
-| `test_threadpool_futures`           | `256` 个异步返回值校验 + `64` 个提前销毁 Future 压测        | `craft_future_get()` 同步与引用计数防 UAF/泄漏    |
-| `test_threadpool_nested_stealing`   | 父任务在 Worker 内提交 `256` 个子任务，断言被其他线程窃取   | `tls_worker_id` 本地直推 + 跨 Worker 无锁窃取     |
-| `test_threadpool_graceful_shutdown` | 提交 `2'000` 任务后不调 `wait_idle` 直接 `craft_tp_destroy` | 停机排空全部已受理任务且安全回收所有线程          |
+| 测试用例                                  | 验证目标                                                          | 覆盖关键机制                                         |
+|:------------------------------------------|:------------------------------------------------------------------|:-----------------------------------------------------|
+| `test_deque_single_thread`                | 边界容量、LIFO 弹出与 FIFO 窃取顺序（使用带魔数与校验和的堆载荷） | `WS_DEQUE_CAPACITY` 满队列拒绝与顺序语义             |
+| `test_deque_multi_thief_stress`           | 1 拥有者 + 4 窃取者并发处理堆载荷 `deque_payload_t`               | 验证每个元素**恰好被消费 1 次**且载荷字节完整无竞争  |
+| `test_threadpool_parallel_sum`            | 并发提交 `10'000` 个累加任务并校验精确总和                        | 全局队列注入、并发唤醒与 `craft_tp_wait_idle()`      |
+| `test_threadpool_futures`                 | `256` 个异步返回值校验 + `64` 个提前销毁 Future 压测              | `craft_future_get()` 同步与引用计数防 UAF/泄漏       |
+| `test_threadpool_nested_stealing`         | 父任务在 Worker 内提交 `256` 个子任务，断言被其他线程窃取         | `tls_worker_id` 本地直推 + 跨 Worker 无锁窃取        |
+| `test_threadpool_graceful_shutdown`       | 提交 `2'000` 任务后不调 `wait_idle` 直接 `craft_tp_destroy`       | 停机排空全部已受理任务且安全回收所有线程             |
+| `test_threadpool_deque_overflow_fallback` | 在 Worker 内提交超过 `1'024` 容量的子任务                         | 验证 Chase-Lev 满队列自动溢出回退到全局 FIFO 队列    |
+| `test_threadpool_worker_counts`           | 覆盖多种 Worker 数量边界配置                                      | 线程池初始化、窃取环形索引与销毁回收                 |
+| `test_threadpool_tls_isolation`           | 同时创建双线程池实例交叉提交任务                                  | 验证 `tls_worker_pool` + `tls_worker_id` 双字段隔离  |
+| `test_threadpool_submit_shutdown_race`    | 多线程并发 `submit*()` 竞态 `craft_tp_shutdown()`                 | 验证 `active_submitters` Dekker `seq_cst` 门控无丢失 |
+| `test_future_concurrent_waiters`          | 多线程同时调用同一 `craft_future_get()`                           | 验证 `cond_broadcast` 与原子引用计数协同唤醒无竞态   |
 
 ---
 
@@ -86,7 +96,7 @@ TSan 会在每条内存读写与同步原语处插桩维护向量时钟（Vector
 `CMakeLists.txt` 已内置 `-DCRAFT_ENABLE_TSAN=ON` 开关：
 
 ```bash
-# 使用 GCC 13/14 或 Clang 19+ 构建 TSan 版本（Linux 6.6+/WSL2 建议配合 setarch x86_64 -R 兼容 ASLR）
+# 使用 GCC 14+ 或 Clang 19+ 构建 TSan 版本（Ubuntu 24.04 默认 gcc 13.3 缺少 <stdckdint.h>；Linux 6.6+/WSL2 建议配合 setarch x86_64 -R 兼容 ASLR）
 cmake -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCRAFT_ENABLE_TSAN=ON
 cmake --build build-tsan --target test_threadpool -j
 setarch x86_64 -R ctest --test-dir build-tsan -R lab05_threadpool_test --output-on-failure -V
@@ -94,7 +104,7 @@ setarch x86_64 -R ctest --test-dir build-tsan -R lab05_threadpool_test --output-
 
 > 若采用单实验独立构建，请同时传递编译与链接标志：
 >
-`cmake -S labs/lab05_threadpool -B build-lab05-tsan -DCMAKE_C_FLAGS="-fsanitize=thread -O1 -g -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"`
+> `cmake -S labs/lab05_threadpool -B build-lab05-tsan -DCMAKE_C_FLAGS="-fsanitize=thread -O1 -g -fno-omit-frame-pointer" -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"`
 
 **合格标准**：连续循环运行 20 次均输出 `ALL TESTS PASSED` 且 TSan **0 WARNING / 0 ERROR**：
 
@@ -117,7 +127,7 @@ ctest --test-dir build-asan -R lab05_threadpool_test --output-on-failure -V
 
 ---
 
-## 4. 生产级性能观测与调优指南
+## 4. 工程性能观测与调优指南
 
 ### 4.1 常见性能陷阱与避坑法则
 
@@ -153,7 +163,7 @@ perf stat -e cycles,instructions,cache-references,cache-misses,L1-dcache-load-mi
 ## 5. 阶段五通关检查清单
 
 - [ ] 完整阅读第 16~20 周理论文档，掌握 `clone()`、`futex`、MESI/Store Buffer、6 种内存序与 Chase-Lev 证明。
-- [ ] 使用 GCC 13/14 或 Clang 19+（`-std=c23 -Wall -Wextra -pedantic`）零警告编译 `labs/lab05_threadpool`。
-- [ ] 通过 TSan（`-fsanitize=thread`）与 ASan+UBSan（`-fsanitize=address,undefined`）全部 6 项测试，零警告、零泄漏。
+- [ ] 使用 GCC 14+ 或 Clang 19+（`-std=c23 -Wall -Wextra -pedantic`）零警告编译 `labs/lab05_threadpool`。
+- [ ] 通过 TSan（`-fsanitize=thread`）与 ASan+UBSan（`-fsanitize=address,undefined`）全部 11 项测试，零警告、零泄漏。
 - [ ] 独立完成 [labs/lab05_threadpool/debug_exercise.md](../../labs/lab05_threadpool/debug_exercise.md) 中的 3 项排错压测实验与
   4 道思考题。

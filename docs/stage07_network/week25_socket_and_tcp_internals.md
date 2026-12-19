@@ -7,8 +7,8 @@
 
 ## 1. Socket 抽象与 Linux 内核网络数据路径
 
-在 Linux “一切皆文件” 的设计哲学下，一个网络套接字（Socket）在进程的文件描述符表（`files_struct`）中表现为一个普通整数 `fd`
-，但其底层通过 VFS `sockfs` 桥接到内核网络子系统的 `struct socket` 与传输层控制块 `struct sock`（TCP 对应
+在 Linux “一切皆文件” 的设计哲学下，一个网络套接字（Socket）在进程的文件描述符表（`files_struct`）中表现为一个普通整数 `fd`，
+但其底层通过 VFS `sockfs` 桥接到内核网络子系统的 `struct socket` 与传输层控制块 `struct sock`（TCP 对应
 `struct tcp_sock`）：
 
 ```text
@@ -88,14 +88,18 @@
 |  SYN Queue (半连接队列)  | ──▶ | Accept Queue (全连接队列) | ──▶ | 返回已连接 cfd  |
 |   状态: SYN_RCVD        |     |   状态: ESTABLISHED      |     | 交由 epoll 管理|
 +------------------------+     +-------------------------+     +---------------+
-  上限受控于:                     上限受控于:
-  min(tcp_max_syn_backlog,       min(listen() 的 backlog 参数,
-      somaxconn, backlog)            /proc/sys/net/core/somaxconn)
+  上限受控于 (Linux 4.4+):        上限受控于:
+  sk_max_ack_backlog =           min(listen() 的 backlog 参数,
+    min(backlog, somaxconn)          /proc/sys/net/core/somaxconn)
+  (tcp_max_syn_backlog 协同
+   syncookie 触发阈值)
 ```
 
 1. **半连接队列（SYN Queue）**：
     - 存放已收到 `SYN` 并回复 `SYN+ACK`、正在等待对端第三次 `ACK` 的连接（`SYN_RCVD`）。
-    - 容量受 `/proc/sys/net/ipv4/tcp_max_syn_backlog` 与 `somaxconn` 共同限制。
+    - **Linux 4.4+ 真实上限语义**：内核将半连接队列与全连接队列统一受控于 `sk_max_ack_backlog = min(backlog, somaxconn)`
+      ；而 `/proc/sys/net/ipv4/tcp_max_syn_backlog` 主要用于与 `tcp_syncookies` 回退机制交互（在队列接近上限或启用
+      `syncookies=1` 时决定何时无状态签发 SYN cookie，不再是简单的三者取 `min`）。
     - **SYN Flood 防护**：Linux 默认启用 `/proc/sys/net/ipv4/tcp_syncookies = 1`。当半连接队列打满时，内核不再分配
       `request_sock` 内存，而是把连接摘要编码进 `SYN+ACK` 的初始序列号（ISN）中无状态校验。
 2. **全连接队列（Accept Queue）**：
@@ -103,8 +107,8 @@
     - **真实容量公式**：`Actual_Accept_Queue_Max = min(backlog, net.core.somaxconn)`。在 Ubuntu 24.04（现代 5.4+ / 6.x 内核）中
       `somaxconn` 默认为 `4096`。
     - **全连接队列溢出后果**：
-        - 当 `net.ipv4.tcp_abort_on_overflow = 0`（默认）：内核直接丢弃客户端的第三次 `ACK`，随后按退避周期重传 `SYN+ACK`
-          ，导致客户端建连延迟飙升至 `1s / 3s / 7s`！
+        - 当 `net.ipv4.tcp_abort_on_overflow = 0`（默认）：内核直接丢弃客户端的第三次 `ACK`，随后按退避周期重传 `SYN+ACK`，
+          导致客户端建连延迟飙升至 `1s / 3s / 7s`！
         - 当 `net.ipv4.tcp_abort_on_overflow = 1`：内核直接回发 `RST`，客户端立刻收到
           `ECONNRESET (Connection reset by peer)`。
     - **线上排障命令**：
@@ -121,12 +125,12 @@
 
 ### 3.1 `TIME_WAIT`（主动关闭方的 2MSL 守护态）
 
-**只有主动先调用 `close()` 发送第一个 `FIN` 的一方**才会进入 `TIME_WAIT`，在 Linux 内核中硬编码持续 `60 秒`（
-`TCP_TIMEWAIT_LEN = 60 * HZ`，即 `2MSL`）。
+**只有主动先调用 `close()` 发送第一个 `FIN` 的一方**才会进入 `TIME_WAIT`，在 Linux 内核中硬编码持续 `60 秒`
+（`TCP_TIMEWAIT_LEN = 60 * HZ`，即 `2MSL`）。
 
 - **为什么不能取消 `TIME_WAIT`？**
-    1. **可靠终止四次挥手**：如果最后一个 `ACK` 在网络中丢失，被动方会重传 `FIN`；主动方停留在 `TIME_WAIT` 才能补发 `ACK`
-       ，否则被动方收到 `RST` 报错。
+    1. **可靠终止四次挥手**：如果最后一个 `ACK` 在网络中丢失，被动方会重传 `FIN`；主动方停留在 `TIME_WAIT` 才能补发 `ACK`，
+       否则被动方收到 `RST` 报错。
     2. **防止迷途旧报文污染新连接**：保证本次四元组 `(src_ip, src_port, dst_ip, dst_port)`
        上仍在路由网络中延迟游荡的旧分组自然消亡，不会被随后复用的同四元组新连接误收。
 - **高并发短连接下的危害与解法**：
@@ -143,9 +147,9 @@
 当对端主动关闭连接发来 `FIN` 后，本端内核自动回复 `ACK` 并把套接字置为 `CLOSE_WAIT`，随后通知应用层 `recv()` 返回 `0`。
 
 - **正常生命周期**：极短（微秒级），应用层读到 `0` 后迅速清理资源并调用 `close(fd)`，连接立刻转为 `LAST_ACK` -> `CLOSED`。
-- **线上出现大量 `CLOSE_WAIT` 的唯一本质**： **本端代码 Bug**——忘记在 `recv() == 0` 或异常分支调用 `close(fd)`
-  ，或者工作线程发生死锁/阻塞，迟迟没机会执行 `close(fd)`。这会持续泄漏文件描述符直至耗尽 `RLIMIT_NOFILE`（`EMFILE`
-  ）导致整个服务瘫痪！
+- **线上出现大量 `CLOSE_WAIT` 的唯一本质**：**本端代码 Bug**——忘记在 `recv() == 0` 或异常分支调用 `close(fd)`，
+  或者工作线程发生死锁/阻塞，迟迟没机会执行 `close(fd)`。这会持续泄漏文件描述符直至耗尽 `RLIMIT_NOFILE`（`EMFILE`）
+  导致整个服务瘫痪！
 
 ---
 
@@ -217,7 +221,7 @@ static constexpr int LISTEN_BACKLOG = 4'096;
 
 ### 5.1 为什么 TCP 根本没有“消息边界”？
 
-初学者常说“TCP 粘包”，但从 TCP 协议设计来看， **TCP 是纯粹的无边界字节流（Byte Stream）协议**，底层根本不存在应用层的“包”概念！
+初学者常说“TCP 粘包”，但从 TCP 协议设计来看，**TCP 是纯粹的无边界字节流（Byte Stream）协议**，底层根本不存在应用层的“包”概念！
 
 ```text
 应用层两次 send():     [ HTTP Req #1 (60B) ]   [ HTTP Req #2 (60B) ]
@@ -237,7 +241,7 @@ static constexpr int LISTEN_BACKLOG = 4'096;
                    └──────────────────────────────────────────────────┘
 ```
 
-因此， **任何基于 TCP 的应用层协议都必须自行定义分帧（Framing）边界**：
+因此，**任何基于 TCP 的应用层协议都必须自行定义分帧（Framing）边界**：
 
 1. **定界符分帧**：如 HTTP 头部以 `\r\n\r\n` 结束，Redis RESP / 阶段九 `craft-kv`（RESP2 + Inline 文本协议）行以 `\r\n` 结束。
 2. **显式长度声明**：如 HTTP/1.1 的 `Content-Length: N` 指定 Body 精确字节数，或 RESP2 的 `$len\r\n<bytes>\r\n` 块字符串长度前缀。
@@ -246,7 +250,7 @@ static constexpr int LISTEN_BACKLOG = 4'096;
 
 ### 5.2 网络字节序（Big-Endian）与地址转换
 
-x86-64 / ARM64 主机 CPU 通常采用 **小端序（Little-Endian，低位字节在低地址）**，而 TCP/IP 协议栈规定网络传输统一采用
+x86-64 / ARM64 主机 CPU 通常采用**小端序（Little-Endian，低位字节在低地址）**，而 TCP/IP 协议栈规定网络传输统一采用
 **大端序（Big-Endian / Network Byte Order）**。
 
 ```c

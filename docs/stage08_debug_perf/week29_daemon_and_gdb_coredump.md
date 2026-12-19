@@ -1,15 +1,15 @@
 # 阶段八（第 29 周）：生产级 Linux 守护进程化与 GDB 深度调试实战
 
 > **模块目标**：彻底掌握 Linux 会话/进程组内核模型、经典双 `fork` 守护进程与现代 `systemd` 托管范式、`flock` 排他 PID
-> 锁及异步信号安全机制；建立以 Core Dump 事后尸检、GDB 硬件观察点与 Sanitizers/Valgrind 为核心的生产级故障诊断体系。
+> 锁及异步信号安全机制；建立以 Core Dump 事后尸检、GDB 硬件观察点与 Sanitizers/Valgrind 为核心的故障诊断体系。
 
 ---
 
 ## 1. 生产级 Linux 守护进程（Daemon）内核原理解析
 
-守护进程（Daemon）是脱离任何交互式终端、长期在后台运行的系统服务进程（如 `sshd`、`nginx`、`redis-server`、`craft-kv`
-）。要真正写对守护进程，必须先理解内核中**进程（Process）、进程组（Process Group）、会话（Session）与控制终端（Controlling
-Terminal）**四者的层级关系。
+守护进程（Daemon）是脱离任何交互式终端、长期在后台运行的系统服务进程（如 `sshd`、`nginx`、`redis-server`、`craft-kv`）。
+要真正写对守护进程，必须先理解内核中**进程（Process）、进程组（Process Group）、会话（Session）与控制终端（Controlling Terminal）**
+四者的层级关系。
 
 ### 1.1 会话、进程组与控制终端关系图
 
@@ -62,20 +62,24 @@ Terminal）**四者的层级关系。
     - 为什么必须做第二次 `fork()`？因为第一次子进程是 **Session Leader**。根据 POSIX/System V 规则，一个没有控制终端的
       Session Leader 只要意外以非 `O_NOCTTY` 方式 `open("/dev/ttyS0", ...)` 等终端设备，内核就会自动将其重新绑定为该会话的控制终端！
     - 第二次 `fork()` 产生的 **孙进程**不再是 Session Leader（其 PID != SID），内核从机制上永久禁止其重新获取控制终端。
-    - 首次子进程退出时会向其会话发 `SIGHUP`，因此在第二次 `fork()` 前临时忽略 `SIGHUP` 可防止孙进程被误杀。
-4. **调用 `umask(0)`**：
-    - 清除从父进程 Shell 继承的文件权限掩码（通常为 `0022`），确保守护进程创建日志文件、Unix Domain Socket
-      或数据文件时，最终权限完全由代码显式传入的 `mode` 决定。
+    - 首次子进程通过 `setsid()` 脱离控制终端后，会话已无控制终端，正常退出不会向孙进程投递 `SIGHUP`；但在第二次 `fork()`
+      前临时忽略 `SIGHUP` 是经典的 **APUE（Advanced Programming in the UNIX Environment）防御性惯例**（防止某些历史系统或极端场景下误杀）。
+4. **调用 `umask(022)`（或按需 `umask(0)`）**：
+    - `lab08_daemon_perf` 采用更安全的 `umask(022)`（避免误创全局可写文件），实际生产若需精确控制 Socket/文件权限也可结合显式
+      `mode` 与 `fchmod()`。
 5. **调用 `chdir("/")`（或指定工作目录）**：
     - 防止守护进程停留在某个可卸载目录（如 `/mnt/data` 或临时目录），导致运维执行 `umount` 时报 `device is busy`。
 6. **重定向标准文件描述符（`0/1/2`）到 `/dev/null`（或日志文件）并关闭继承的其余 FD**：
     - 避免后续误调用 `printf`/`perror` 写入失效终端或意外污染业务 Socket（文件描述符总是分配最小可用编号，若直接关闭
       `0/1/2` 而不占用，下一次 `accept()` 就会拿到 `fd=0`！）。
-    - 在 Linux 5.9+（glibc 2.34+）上，优先使用 `close_range(3U, ~0U, 0)` 一次性在内核态关闭所有继承的额外 FD，避免容器环境中
-      `RLIMIT_NOFILE = 1073741816` 导致逐个 `close()` 循环卡死数分钟。
-7. **在孙进程中原子获取排他 PID 文件锁（`flock(LOCK_EX | LOCK_NB)`）**：
-    - **必须在第二次 `fork()` 之后获取**！否则写入文件的是已退出的中间进程 PID，且锁归属错乱。
-    - 使用 `O_CREAT | O_RDWR | O_CLOEXEC` 打开文件，通过 `flock(fd, LOCK_EX | LOCK_NB)` 获取内核级非阻塞排他锁。
+    - 在 Linux 5.9+（glibc 2.34+）上，优先使用 `close_range(3U, ~0U, 0)` 一次性在内核态关闭所有继承的额外 FD；若系统调用不可用或失败，
+      `lab08_daemon_perf` 回退到遍历 `/proc/self/fd` 关闭（避免在容器 `RLIMIT_NOFILE = 1073741816` 下逐号遍历卡死）。
+7. **在孙进程中原子获取排他 PID 文件锁（`flock(LOCK_EX | LOCK_NB)` + `O_NOFOLLOW` + inode 核验）**：
+    - **必须在第二次 `fork()` 之后获取**！`lab08_daemon_perf` 还利用带 `O_CLOEXEC` 的双 `fork` **就绪管道（readiness
+      pipe）** 将孙进程获取 PID 锁或启动失败的错误码安全回传给原始父进程。
+    - 使用 `O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC` 打开文件（防御符号链接劫持），执行 `flock(fd, LOCK_EX | LOCK_NB)`
+      后再对比 `fstat(fd)` 与 `stat(pid_file)` 的设备号与 inode 号：若在 `open()` 与 `flock()` 之间路径被旧实例
+      `unlink()` 并重建，立刻解锁重试！
     - **为什么不用 `O_CREAT | O_EXCL` 判断单实例？** 如果进程因 `SIGKILL`、断电或 OOM Killer 异常崩溃，PID 文件会残留在磁盘上，基于
       `O_EXCL` 的方案会导致服务永远无法重启！而 `flock()` 锁由内核维护在打开文件描述（Open File
       Description）上：进程一旦崩溃死亡，内核自动关闭所有 FD 并瞬间释放 `flock` 锁，新启动的实例可直接接管并覆写最新 PID！
@@ -123,6 +127,7 @@ static constexpr size_t CRAFT_DAEMON_PID_BUF_SIZE = 32;
 
     if (ftruncate(fd, 0) != 0 || lseek(fd, 0, SEEK_SET) < 0) {
         auto saved_errno = errno;
+        (void)flock(fd, LOCK_UN);
         close(fd);
         errno = saved_errno;
         return CRAFT_DAEMON_INVALID_FD;
@@ -131,6 +136,7 @@ static constexpr size_t CRAFT_DAEMON_PID_BUF_SIZE = 32;
     char buf[CRAFT_DAEMON_PID_BUF_SIZE] = {};
     auto len = snprintf(buf, sizeof(buf), "%lld\n", (long long)getpid());
     if (len <= 0 || (size_t)len >= sizeof(buf)) {
+        (void)flock(fd, LOCK_UN);
         close(fd);
         errno = EIO;
         return CRAFT_DAEMON_INVALID_FD;
@@ -144,6 +150,7 @@ static constexpr size_t CRAFT_DAEMON_PID_BUF_SIZE = 32;
                 continue;
             }
             auto saved_errno = errno;
+            (void)flock(fd, LOCK_UN);
             close(fd);
             errno = saved_errno;
             return CRAFT_DAEMON_INVALID_FD;
@@ -156,8 +163,9 @@ static constexpr size_t CRAFT_DAEMON_PID_BUF_SIZE = 32;
 }
 
 void craft_daemon_release_pidfile(int lock_fd, const char *pid_file) {
-    // 关键顺序：必须在持有 flock 期间先 unlink，再解锁关闭！
-    // 否则在解锁与 unlink 之间的时间窗口内，新启动的实例可能创建同名文件并被误删。
+    // 关键顺序：必须在持有 flock 期间先 unlink，再显式 LOCK_UN 并 close！
+    // 同时，acquire 端必须配合 fstat()/stat() inode 校验与重试，才能彻底封闭
+    // “旧实例 unlink 之前新实例已 open 同名文件”这一极端竞争窗口。
     if (pid_file != nullptr && pid_file[0] != '\0') {
         (void)unlink(pid_file);
     }
@@ -224,9 +232,11 @@ MemoryMax=512M
 MemoryHigh=384M
 CPUQuota=200%
 
-# 运行时目录自动创建 (/run/craft -> /var/run/craft)
+# 运行时目录与日志目录自动创建 (/run/craft 与 /var/log/craft；ProtectSystem=strict 下避免目录不存在失败)
 RuntimeDirectory=craft
 RuntimeDirectoryMode=0755
+LogsDirectory=craft
+LogsDirectoryMode=0755
 
 # 最小权限安全加固 (Sandboxing)
 NoNewPrivileges=true
@@ -297,6 +307,9 @@ static void craft_signal_handler(int signo) {
     return sigaction(SIGPIPE, &ign, nullptr) == 0;
 }
 ```
+
+> **工程实现补充**：在 `labs/lab08_daemon_perf/src/daemon.c` 中，重载标记通过 `atomic_exchange_explicit` 封装为
+> `consume_reload()` 原子消费（避免“先读后清”丢失信号），示例 `daemon_demo.c` 采用 100 ms 分片睡眠提升信号响应速度。
 
 ### 3.2 范式二：Linux 原生 `signalfd()` + `epoll` 统一事件源
 
@@ -403,9 +416,10 @@ coredumpctl gdb <PID>
 
 ### 4.3 GDB 活体调试：硬件观察点、条件断点与在线 Attach
 
-1. **硬件观察点（Hardware Watchpoints）——定位“谁踩了我的内存”终极武器**：
-    - 软件观察点会单步执行每条指令，慢如蜗牛；x86-64 CPU 提供 4 个硬件调试寄存器（`DR0`~`DR3`），GDB 优先使用硬件观察点，
-      **几乎零性能损耗**，一旦有任意线程改写目标内存地址，CPU 硬件瞬间触发异常断下！
+1. **硬件观察点（Hardware Watchpoints）——定位“谁踩了我的内存”利器**：
+    - 软件观察点会单步执行每条指令，慢如蜗牛；x86-64 CPU 提供 **4 个硬件调试寄存器（`DR0`~`DR3`），每个最多监控 8 字节**（合计上限
+      `4 × 8B`），GDB 会优先使用硬件观察点， **几乎零性能损耗**，一旦有任意线程改写目标内存地址，CPU 硬件瞬间触发异常断下（超出
+      4 个或宽度超过 8 字节时 GDB 会自动退化为软件观察点）！
    ```gdb
    (gdb) watch *(uint64_t *)0x7fffffffe120    # 写入监控（值变化时中断）
    (gdb) rwatch g_config.max_connections      # 读取监控（读取时中断）
@@ -415,7 +429,7 @@ coredumpctl gdb <PID>
 2. **条件断点（Conditional Breakpoints）**：
     - 面对循环百万次的偶现 Bug，用条件表达式精准命中：
    ```gdb
-   (gdb) break src/daemon.c:164 if errno == EWOULDBLOCK
+   (gdb) break src/daemon.c:301 if errno == EWOULDBLOCK
    (gdb) condition 2 req_id == 99999          # 动态为 2 号断点追加条件
    (gdb) ignore 2 1000                        # 前 1000 次命中自动忽略
    ```
@@ -458,8 +472,8 @@ Sanitizers (编译期插桩)                           Valgrind (运行期动态
 
 - **CI 门禁日常标配**：为测试目标建立两套 Sanitizer 构建配置——`asan-ubsan`（
   `-fsanitize=address,undefined -fno-omit-frame-pointer`）与 `tsan`（`-fsanitize=thread -fno-omit-frame-pointer`）（本仓库顶层
-  `CMakeLists.txt` 已内置 `-DCRAFT_ENABLE_ASAN=ON` 与 `-DCRAFT_ENABLE_TSAN=ON` 开关），每次提交全量跑一遍单元测试，95%
-  以上的内存越界、UB 和并发竞态会在合并前被秒杀。
+  `CMakeLists.txt` 已内置 `-DCRAFT_ENABLE_ASAN=ON` 与 `-DCRAFT_ENABLE_TSAN=ON` 开关），每次提交全量跑一遍单元测试，绝大多数内存越界、UB
+  和并发竞态会在合并前被拦截。
 - **疑难未初始化值与第三方库排查**：当出现“Debug 正常、Release 随机崩”且怀疑读了未初始化栈/堆内存时，祭出
   `valgrind --track-origins=yes`，它能一路追踪未初始化比特的来源变量。
 

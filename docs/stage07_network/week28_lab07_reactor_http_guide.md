@@ -1,7 +1,7 @@
 # 阶段七（第二十八周）：`lab07_reactor_http` 架构演练、压力测试与内核调优实战
 
-> **模块目标**：完整串联 `lab07_reactor_http` 各核心模块代码与运行时数据流，掌握从构建、单元测试、功能验证（`curl`）、高并发基准压测（
-> `wrk`），到使用 `ss` / `/proc` / `sysctl` 进行 Linux 生产级网络调优的全流程工程实战。
+> **模块目标**：完整串联 `lab07_reactor_http` 各核心模块代码与运行时数据流，掌握从构建、单元测试/端到端测试、功能验证（`curl`
+> ）、高并发基准压测（`wrk`），到使用 `ss` / `/proc` / `sysctl` 进行 Linux 网络调优的全流程工程实战。
 
 ---
 
@@ -53,17 +53,23 @@
 
 ### 2.1 编译与运行 CTest 单元测试
 
-顶层 `CMakeLists.txt` 已默认启用 `labs/lab07_reactor_http`（产物输出至 `build/bin/reactor_http_server` 与
-`build/bin/test_http_parser`）：
+顶层 `CMakeLists.txt` 已默认启用 `labs/lab07_reactor_http`（产物输出至 `build/bin/reactor_http_server`、
+`build/bin/test_http_parser` 与 `build/bin/test_http_server`）：
 
 ```bash
 # 仓库根目录统一构建（若单独构建也可使用 cmake -S labs/lab07_reactor_http -B build-lab07）
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build build --target reactor_http_server test_http_parser -j
+cmake --build build --target reactor_http_server test_http_parser test_http_server -j
 
-# 执行全部单元测试（加 -V 显示各用例详细输出；覆盖缓冲区紧缩扩容、逐字节拆包、流水线、畸形请求、路径穿越防御）
-ctest --test-dir build -R lab07_http_parser_test --output-on-failure -V
+# 执行全部解析器单元测试与服务端端到端测试
+ctest --test-dir build -R "lab07_http_(parser|server)_test" --output-on-failure -V
 ```
+
+`test_http_server`（`lab07_http_server_test`）新增覆盖了 6 组真实 TCP 端到端场景：`endpoints_health_stats_echo`、
+`static_security_and_status_codes`（405/501/Host/`%20`）、`http10_version_and_keepalive`、`pipelined_sendfile_with_shut_wr`（
+`SHUT_WR` 后保留流水线请求）、`mid_transfer_truncation_closes_conn`（`sendfile() == 0` 立即关闭连接）与
+`idle_timeout_eviction`；事件循环内部采用 `_Atomic bool stop_requested` 标志协同停机，`main.c` 支持 `-b/--bind <ipv4>`
+并由调用方忽略 `SIGPIPE`。
 
 预期测试输出：
 
@@ -92,8 +98,8 @@ EOF
 # 生成一个 4 MiB 二进制文件用于验证 sendfile 零拷贝与 EPOLLOUT 背压
 dd if=/dev/urandom of=/tmp/craft_www/blob.bin bs=1M count=4 status=none
 
-# 启动服务器（监听 8080，静态根 /tmp/craft_www，空闲超时 30 秒）
-./build/bin/reactor_http_server --port 8080 --root /tmp/craft_www --timeout 30
+# 启动服务器（支持 -b/--bind <ipv4>，监听 127.0.0.1:8080，静态根 /tmp/craft_www，空闲超时 30 秒）
+./build/bin/reactor_http_server --bind 127.0.0.1 --port 8080 --root /tmp/craft_www --timeout 30
 ```
 
 ---
@@ -208,5 +214,5 @@ strace -c -p $(pgrep -n -f reactor_http_server)
 
 ## 6. 下一步：故障排错实战
 
-完成正常构建与压测后，请务必前往 [labs/lab07_reactor_http/debug_exercise.md](../../labs/lab07_reactor_http/debug_exercise.md)
-，亲手复现并排障 `SIGPIPE` 闪退、`EPOLLET` 卡死与 `CLOSE_WAIT` 泄漏三大经典线上事故！
+完成正常构建与压测后，请务必前往 [labs/lab07_reactor_http/debug_exercise.md](../../labs/lab07_reactor_http/debug_exercise.md)，
+亲手复现并排障 `SIGPIPE` 闪退、`EPOLLET` 卡死与 `CLOSE_WAIT` 泄漏三大经典线上事故！

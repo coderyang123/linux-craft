@@ -58,6 +58,8 @@ typedef struct http_request
     size_t header_count;
     size_t content_length;
     bool has_content_length;
+    bool has_host;
+    bool saw_conn_close;
     bool keep_alive;
     uint8_t* body;
     size_t body_len;
@@ -66,6 +68,7 @@ typedef struct http_request
 typedef struct http_parser
 {
     enum HttpParseState state;
+    uint16_t error_status;
     size_t total_header_bytes;
 } http_parser_t;
 

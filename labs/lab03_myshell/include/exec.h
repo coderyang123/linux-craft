@@ -20,6 +20,8 @@ typedef struct
 
 void shell_context_init(shell_context_t* ctx);
 
+bool shell_set_foreground_pgrp(const shell_context_t* ctx, pid_t pgid);
+
 [[nodiscard]] bool is_builtin_command(const char* name);
 
 [[nodiscard]] enum ShellStatus run_builtin(shell_context_t* ctx,

@@ -17,6 +17,7 @@ typedef struct http_server http_server_t;
 
 typedef struct http_server_config
 {
+    const char* bind_addr; // IPv4 literal (e.g. "127.0.0.1"); nullptr binds INADDR_ANY
     uint16_t port;
     const char* doc_root;
     uint32_t idle_timeout_sec;
@@ -31,6 +32,9 @@ typedef struct http_server_stats
     uint64_t timed_out_conns;
 } http_server_stats_t;
 
+// Note: sendfile() does not accept MSG_NOSIGNAL, so callers should ignore SIGPIPE
+// (e.g., install SIG_IGN for SIGPIPE) before running the server to avoid termination
+// when a peer closes mid-transfer.
 [[nodiscard]] http_server_t* http_server_create(const http_server_config_t* cfg);
 void http_server_destroy(http_server_t* srv);
 

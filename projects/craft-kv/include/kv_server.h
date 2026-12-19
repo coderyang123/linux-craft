@@ -27,9 +27,14 @@ typedef struct kv_server
     int listen_fd;
     int timer_fd;
     uint16_t port;
+    char bind_addr[KV_MAX_HOST_LEN];
     enum KvRole role;
     char master_host[KV_MAX_HOST_LEN];
     uint16_t master_port;
+    bool master_handshake_done;
+    int64_t reconnect_at_ms;
+    uint32_t reconnect_backoff_ms;
+    bool accept_paused;
     kv_conn_t* listen_conn;
     kv_conn_t* timer_conn;
     kv_conn_t* master_conn;
@@ -58,6 +63,15 @@ void kv_server_destroy(kv_server_t* srv);
     uint16_t port
 );
 void kv_server_clear_replicaof(kv_server_t* srv);
+
+[[nodiscard]] enum KvStatus kv_server_encode_set_command(
+    kv_buf_t* wire,
+    const char* key,
+    size_t key_len,
+    const char* val,
+    size_t val_len,
+    int64_t expire_at_ms
+);
 
 void kv_server_exec_command(
     kv_server_t* srv,

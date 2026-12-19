@@ -14,7 +14,7 @@ Linux 从内核 2.6 引入了 **`futex`**（Fast Userspace Mutex），将所有�
 `pthread_rwlock_t`、`sem_t`、Go 的 `runtime.futexsleep`、C++ 的 `std::mutex`）统一建立在同一个核心思想之上：
 
 > **无竞争时，100% 在用户态通过单条原子指令（CAS）完成，零系统调用；仅当真正发生锁竞争时，才通过 `SYS_futex` 陷入内核挂起当前线程，释放
-CPU！**
+> CPU！**
 
 ### 1.1 `futex` 三态状态机与快慢路径全景图
 
@@ -137,7 +137,7 @@ if (q->count > 0) {
 `pthread_rwlock_t` 允许多个读者并发进入临界区，而写者独占访问。但 glibc 默认属性 `PTHREAD_RWLOCK_PREFER_READER_NP` 存在隐患：
 
 - 当写者阻塞等待时，新到达的读者仍可插队获取读锁。
-- 在高并发读多写少场景下，如果读锁始终不断流， **写者可能被无限期饿死**！
+- 在高并发读多写少场景下，如果读锁始终不断流，**写者可能被无限期饿死**！
 
 解决方案：显式设置为写者优先：
 
@@ -149,8 +149,8 @@ pthread_rwlock_init(&rwlock, &rwattr);
 pthread_rwlockattr_destroy(&rwattr);
 ```
 
-> **性能真相**：在极短临界区（如仅读取一个 8 字节字段）中，`pthread_rwlock_t` 往往 **比普通 `pthread_mutex_t` 更慢**
-> ！因为每个读者进入和离开都必须对共享读计数执行原子 RMW，引发所有核心对同一缓存行的剧烈写失效（Cache-Line
+> **性能真相**：在极短临界区（如仅读取一个 8 字节字段）中，`pthread_rwlock_t` 往往**比普通 `pthread_mutex_t` 更慢**！
+> 因为每个读者进入和离开都必须对共享读计数执行原子 RMW，引发所有核心对同一缓存行的剧烈写失效（Cache-Line
 > Bouncing）。仅当读操作本身耗时较长（如遍历一棵 B-Tree 或序列化大对象）且读比例远高于写时，读写锁才有正收益。
 
 ### 4.2 线程屏障 `pthread_barrier_t`
@@ -174,14 +174,14 @@ if (rc == PTHREAD_BARRIER_SERIAL_THREAD) {
 
 ### 5.1 死锁的四个 Coffman 必要条件
 
-死锁发生 **当且仅当**以下四个条件同时成立：
+死锁发生**当且仅当**以下四个条件同时成立：
 
 1. **互斥（Mutual Exclusion）**：资源同一时刻只能被一个线程占有。
 2. **占有并等待（Hold and Wait）**：线程持有至少一把锁的同时，又去请求另一把被他人持有的锁。
 3. **不可剥夺（No Preemption）**：已获得的锁不能被外部强制抢走，只能由持有者主动释放。
 4. **循环等待（Circular Wait）**：存在线程闭环 $T_1 \to T_2 \to \dots \to T_n \to T_1$，每个线程都在等待下一个线程持有的锁。
 
-### 5.2 生产级防死锁三条铁律
+### 5.2 工程防死锁三条铁律
 
 1. **严格全局锁序（Lock Hierarchy / Lock Ordering）**：破坏条件 4（循环等待）。为系统中每一把互斥锁赋予固定层级号（Level 1 <
    Level 2 < Level 3），规定任何调用路径只能按层级严格递增顺序加锁；若对同类型两个对象同时加锁（如银行账户转账 `from` ->

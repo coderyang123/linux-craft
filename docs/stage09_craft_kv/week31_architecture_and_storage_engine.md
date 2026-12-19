@@ -1,7 +1,7 @@
 # 阶段九（第 31 周）：`craft-kv` 系统全景架构与存储引擎深度剖析
 
 > **模块目标**：打通前八个阶段的系统编程知识，从内核 I/O 事件多路复用、渐进式 Rehash 哈希表、双策略 TTL 过期淘汰，到基于
-> CRC32 校验与原子 `rename` 的崩溃安全 Write-Ahead Log（WAL），透彻掌握工业级内存数据库引擎的核心设计原理与 Modern C23 落地实现。
+> CRC32 校验与原子 `rename` 的崩溃安全 Write-Ahead Log（WAL），掌握单节点内存数据库引擎的核心设计原理与 Modern C23 落地实现。
 
 ---
 
@@ -40,7 +40,7 @@
 |                                     |  (kv_dict.c)            |   | (kv_server.c)              |  |
 |                                     |  - Dual-table ht[0]/ht[1]   | - Master: SYNC snapshot +  |  |
 |                                     |  - Progressive Rehash   |   |   incremental RESP stream  |  |
-|                                     |  - Seeded FNV-1a 64-bit |   | - Replica: non-blocking    |  |
+|                                     |  - SipHash-2-4 (128b)   |   | - Replica: non-blocking    |  |
 |                                     |  - Lazy + Active TTL    |   |   upstream + READONLY gate |  |
 |                                     +------------+------------+   +----------------------------+  |
 |                                                  |                                                |
@@ -71,7 +71,7 @@ Cache 命中率）与内核协议栈拷贝**。
 | **网络事件模型**   | 单线程主循环 (`epoll`/`kqueue`) + 可选 I/O 线程 | 多线程 Libevent + Worker 线程池     | 单线程 `epoll` ET (`EPOLLET`) Reactor + `timerfd`     |
 | **核心索引结构**   | 渐进式 Rehash 链式哈希表 (`dict`)               | 分段锁哈希表 + 后台维护线程扩容     | 双表渐进式 Rehash 链式哈希表 (`kv_dict_t`)            |
 | **内存与对象模型** | jemalloc + 多种底层编码 (SDS/Listpack/Skiplist) | Slab Allocator（固定 Chunk 尺寸类） | 紧凑二进制安全键值对（长度前缀 + 零拷贝切片视图）     |
-| **持久化能力**     | RDB 快照 + AOF 追加日志（支持混合持久化）       | 纯内存缓存，无持久化                | 二进制 CRC32 校验 WAL + 原子压缩 (`BGREWRITE`)        |
+| **持久化能力**     | RDB 快照 + AOF 追加日志（支持混合持久化）       | 纯内存缓存，无持久化                | 二进制 CRC32 校验 WAL + 同步原子压缩 (`BGREWRITE`)    |
 | **过期淘汰策略**   | 惰性删除 + 周期随机采样（20 key/轮）            | 惰性删除 + LRU 维护线程             | 惰性校验 + `timerfd` 驱动周期随机采样（20 key/轮）    |
 | **主从复制机制**   | 异步复制（`PSYNC` 部分重同步 + 复制积压缓冲区） | 原生无内置复制（依赖代理层）        | 异步复制（`SYNC` 全量流 + 实时命令传播 + `READONLY`） |
 
@@ -89,8 +89,8 @@ Cache 命中率）与内核协议栈拷贝**。
 
 ### 2.2 双表结构 `ht[0]` / `ht[1]` 与分摊迁移机制
 
-`craft-kv` 采用与 Redis 同源的 **双表渐进式 Rehash（Progressive Rehashing）**，将一次巨大的 $O (N)$
-停顿打散为成千上万次微秒级的 $O (1)$ 迁移步长：
+`craft-kv` 采用与 Redis 同源的 **双表渐进式 Rehash（Progressive Rehashing）**，将一次巨大的 $O(N)$
+停顿打散为成千上万次微秒级的 $O(1)$ 迁移步长：
 
 ```
                  +-------------------------------------------+
@@ -116,31 +116,23 @@ Cache 命中率）与内核协议栈拷贝**。
 1. **缓存 64 位哈希值（Cached Hash）**：
    每个 `kv_entry_t` 节点都保存创建时计算好的 `uint64_t hash`。在渐进式迁移节点时，只需一次位运算
    `entry->hash & ht[1].mask` 即可算出新桶下标， **无需重新扫描 Key 字节流计算哈希**。
-2. **加盐 FNV-1a 64 位哈希（防 HashDoS）**：
-   每个 `kv_dict_t` 实例初始化时混合时间戳与实例地址生成独立 `hash_seed`：
+2. **SipHash-2-4 带密钥哈希（`getrandom()` 随机种子，防 HashDoS）**：
+   每个 `kv_dict_t` 实例初始化时通过 Linux `getrandom(..., GRND_NONBLOCK)` 生成独立的 128 位密钥 `(k0, k1)`
+   （若系统启动早期熵池未就绪或不可用则自动降级回退混合种子），采用密码学级伪随机函数 **SipHash-2-4**（参考
+   `projects/craft-kv/src/kv_dict.c` 中的 `dict_hash_bytes()`），从根本上抵御恶意构造同桶碰撞引发的 HashDoS 退化：
    ```c
-   static constexpr uint64_t KV_DICT_FNV_OFFSET_BASIS = 14'695'981'039'346'656'037ULL;
-   static constexpr uint64_t KV_DICT_FNV_PRIME = 1'099'511'628'211ULL;
-
-   [[nodiscard]] static uint64_t dict_hash_bytes(const char *key, size_t len, uint64_t seed) {
-       uint64_t h = KV_DICT_FNV_OFFSET_BASIS ^ seed;
-       auto p = (const uint8_t *)key;
-       for (size_t i = 0; i < len; ++i) {
-           h ^= p[i];
-           h *= KV_DICT_FNV_PRIME;
-       }
-       // Avalanche finalizer (SplitMix64 混淆步，改善低位掩码均匀性)
-       h ^= h >> 30;
-       h *= 0xBF58'476D'1CE4'E5B9ULL;
-       h ^= h >> 27;
-       h *= 0x94D0'49BB'1331'11EBULL;
-       h ^= h >> 31;
-       return h;
+   // SipHash-2-4 初始化状态（摘自 projects/craft-kv/src/kv_dict.c）
+   [[nodiscard]] static uint64_t dict_hash_bytes(
+       const char* key, size_t len, uint64_t k0, uint64_t k1) {
+       uint64_t v0 = 0x736F'6D65'7073'6575ULL ^ k0;
+       uint64_t v1 = 0x646F'7261'6E64'6F6DULL ^ k1;
+       uint64_t v2 = 0x6C79'6765'6E65'7261ULL ^ k0;
+       uint64_t v3 = 0x7465'6462'7974'6573ULL ^ k1;
+       // 随后按 8 字节分组执行 2 轮 SipRound 压缩，末尾 4 轮 SipRound 终混输出 64 位哈希
+       ...
    }
    ```
-   > **为什么加 SplitMix64 Avalanche 尾混？** FNV-1a 在短字符串（如 `"k1"`, `"k2"`, `"k3"`）的低比特位上离散度偏弱，而 2
-   的幂次桶掩码 `hash & (size - 1)` 恰好只取低位。追加一轮 64 位雪崩混淆后，短 Key 冲突率骤降，且额外开销仅为 3 次位移 + 2
-   次乘法（约 2 ns）。
+   > 相比单纯加盐的 FNV-1a，SipHash-2-4 对短键与构造键都具备极强雪崩性与抗碰撞能力，同时保持每字节仅数个 CPU 周期的吞吐。
 3. **空桶步长上限保护**：
    若旧表高度稀疏（例如删空了 99% 的 Key），单次 `dict_rehash_step(dict, 1)` 最多跳过 `max_buckets * 10`
    个连续空桶后立即返回，严格约束最坏情况下的单次操作延迟上界。
@@ -158,7 +150,7 @@ Cache 命中率）与内核协议栈拷贝**。
 在高频小对象分配场景下（百万级短 Key/Value），直接调用 `malloc`/`free` 会触发 glibc ptmalloc 的堆元数据开销与碎片化。在
 `craft-kv` 架构中，可以将 `kv_entry_t`（固定 56 字节）交由阶段四实现的 **定长 Slab / Segregated Memory Pool** 接管：
 
-- 固定大小节点 `kv_entry_t` 从 64B Slab 空闲链表 $O (1)$ 弹出，且相邻节点物理连续，极大提升拉链遍历时的 CPU L1 Cache
+- 固定大小节点 `kv_entry_t` 从 64B Slab 空闲链表 $O(1)$ 弹出，且相邻节点物理连续，极大提升拉链遍历时的 CPU L1 Cache
   空间局部性。
 - 可变长字符串按尺寸分级（32B / 64B / 128B / 256B / 大块直走堆分配），将单条 KV 记录的堆头开销压缩至极低。
 
@@ -166,8 +158,8 @@ Cache 命中率）与内核协议栈拷贝**。
 
 ## 3. 双策略 TTL 过期淘汰机制
 
-为每个 Key 单独创建一个内核定时器是不现实的（100 万个 Key 会瞬间耗尽内核资源与 CPU）。工业级内存数据库统一采用
-**“惰性过期 + 主动随机采样”** 的双保险架构。
+为每个 Key 单独创建一个内核定时器是不现实的（100 万个 Key 会瞬间耗尽内核资源与 CPU）。现代内存数据库统一采用 **“惰性过期 +
+主动随机采样”** 的双保险架构。
 
 ### 3.1 时间基准选择：`CLOCK_REALTIME` vs `CLOCK_MONOTONIC`
 
@@ -238,52 +230,63 @@ Cache 命中率）与内核协议栈拷贝**。
 
 - **`op`**：`enum KvWalOp : uint8_t` —— `KV_WAL_OP_SET = 1` 或 `KV_WAL_OP_DEL = 2`。
 - **端序与对齐安全**：所有整数字段均按显式 Little-Endian 逐字节编码/解码，彻底消除不同架构端序差异、结构体填充空洞（Padding）及未对齐访问未定义行为。
-- **TTL 持久化语义**：`EXPIRE key seconds` 转换为绝对过期时间戳后以 `KV_WAL_OP_SET` 记录当前值与新的 `expire_at_ms`
-  。重放时若发现 `expire_at_ms > 0 && expire_at_ms <= now_ms`，则不仅跳过写入，还会清除日志中该键更早的历史版本，确保状态机完全幂等。
+- **TTL 持久化与回放语义**：`EXPIRE key seconds` 转换为绝对过期时间戳后以 `KV_WAL_OP_SET` 记录当前值与新的
+  `expire_at_ms`。
+  重放时若发现 `expire_at_ms > 0 && expire_at_ms <= now_ms`，则调用 `kv_dict_del()` 从**内存字典（in-memory dict）**删除该键（
+  **不会**就地删除磁盘上更早的历史 WAL 字节，历史记录会在下次 `BGREWRITE` 压缩时一并清除），确保恢复后的内存状态幂等。
+- **WAL 写入一致性与校验表**：服务端对 `SET`/`DEL`/`EXPIRE` 均遵循 **WAL-first 一致性**——先追加 WAL（失败则用 `pre_offset`
+  `ftruncate` 回滚并直接报错，不改动内存或广播副本），成功后才更新 `dict` 并传播给副本；CRC32 使用 `static constexpr` 256
+  项预计算查表（`KV_WAL_CRC32_TABLE`），WAL 文件打开时持有排他 `flock(LOCK_EX | LOCK_NB)` 防止双进程写坏同一日志。
 
 ### 4.2 三档 `fsync` 刷盘策略权衡
 
 调用 `write()` 仅仅是将字节从用户态拷贝至内核 **Page Cache**，并不保证已落盘。`craft-kv` 通过 `--fsync`
 （区分大小写，传小写值）提供三种持久化强弱档位：
 
-| `--fsync` 参数（对应枚举）                  | 内核系统调用行为                                                 |         吞吐量         |           断电最多丢数据量           | 适用场景                       |
-|:--------------------------------------------|:-----------------------------------------------------------------|:----------------------:|:------------------------------------:|:-------------------------------|
-| **`always`**（`KV_FSYNC_ALWAYS`）           | 每次写命令后立即 `fdatasync(fd)`                                 | 低（受磁盘 IOPS 制约） |          **0 条**（强一致）          | 金融账本、元数据注册中心       |
-| **`everysec`**（`KV_FSYNC_EVERYSEC`，默认） | `write()` 写入 Page Cache，`timerfd` 每 1 秒执行 `fdatasync(fd)` |        **极高**        |              **≤ 1 秒**              | 绝大多数生产业务（Redis 默认） |
-| **`no`**（`KV_FSYNC_NO`）                   | 仅调用 `write()`，完全由 Linux 内核 `pdflush` 后台回写           |          最高          | 取决于内核脏页回写周期（可达数十秒） | 可容忍丢失的准实时缓存         |
+| `--fsync` 参数（对应枚举）                  | 内核系统调用行为                                                                           |         吞吐量         |           断电最多丢数据量           | 适用场景                       |
+|:--------------------------------------------|:-------------------------------------------------------------------------------------------|:----------------------:|:------------------------------------:|:-------------------------------|
+| **`always`**（`KV_FSYNC_ALWAYS`）           | 每次写命令后立即 `fdatasync(fd)`                                                           | 低（受磁盘 IOPS 制约） |          **0 条**（强一致）          | 金融账本、元数据注册中心       |
+| **`everysec`**（`KV_FSYNC_EVERYSEC`，默认） | `write()` 写入 Page Cache，`timerfd` 每 1 秒执行 `fdatasync(fd)`                           |        **极高**        |              **≤ 1 秒**              | 绝大多数通用业务（Redis 默认） |
+| **`no`**（`KV_FSYNC_NO`）                   | 仅调用 `write()`，完全由内核 per-BDI 回写线程（`flush-X:Y` / `kworker/writeback`）异步刷盘 |          最高          | 取决于内核脏页回写周期（可达数十秒） | 可容忍丢失的准实时缓存         |
 
 > **为什么优先使用 `fdatasync()` 而非 `fsync()`？**  
 > `fsync()` 除了刷新文件数据块，还会强制刷新文件的全部 inode 元数据（如 `atime`/`mtime`），在 ext4/XFS 上常导致额外一次随机磁盘
 > I/O；而 `fdatasync()` 仅在文件大小增长（追加写必要元数据）时才刷元数据，吞吐更高。
 
-### 4.3 尾部撕裂（Torn Write）容错与自动截断恢复
+### 4.3 尾部撕裂（Torn Write）容错 vs 中间损坏拦截（`KV_ERR_CORRUPT`）
 
-如果在 `write()` 写入一条 4 KB 记录中途机器突然掉电，磁盘上可能只残留下 17 字节不完整头或半截 Payload。`kv_wal_replay()`
-在启动恢复时执行严格状态机：
+如果在 `write()` 写入一条 4 KB 记录中途机器突然掉电，磁盘末尾可能只残留下不完整头或半截 Payload；反之，若文件**中间**
+某条记录发生位翻转或头损坏，盲目截断会导致其后所有合法记录被静默抹除！`kv_wal_replay()` 严格区分这两种情况：
 
-1. 记录上一条合法记录的结束偏移量 `last_good_offset = 0`。
+1. 记录上一条合法记录的结束偏移量 `last_good_offset = 0` 以及初始文件总大小 `file_size`。
 2. 尝试读取 21 字节帧头：
     - 读到 `0` 字节：正常到达 EOF，回放完成。
-    - 读到 `1..20` 字节：判定为 **头部撕裂**，跳出循环。
-3. 校验 `op` 合法性及 `key_len <= KV_MAX_KEY_LEN`、`val_len <= KV_MAX_VAL_LEN`，防止恶意或损坏长度导致 OOM。
-4. 读取 `key_len + val_len` 载荷，若提前遇到 EOF：判定为 **载荷撕裂**，跳出循环。
-5. 重新计算 IEEE 802.3 CRC32 并与帧头 `crc32` 比对；若不匹配：判定为 **数据位翻转或半落盘损坏**，跳出循环。
+    - 读到 `1..20` 字节：判定为 **EOF 头部撕裂**，标记 `truncated = true` 并跳出循环。
+3. 校验 `op` 合法性（`DEL` 的 `val_len` 必须为 `0`）及 `key_len <= KV_MAX_KEY_LEN`、`val_len <= KV_MAX_VAL_LEN`；非法头元数据直接置
+   **`status = KV_ERR_CORRUPT`** 并退出（**绝不静默截断后续字节**）。
+4. 读取 `key_len + val_len` 载荷，若提前遇到 EOF：判定为 **EOF 载荷撕裂**，标记 `truncated = true` 并跳出循环。
+5. 重新计算 IEEE 802.3 CRC32 并与帧头 `crc32` 比对；若不匹配：
+    - 若 `record_end < file_size`（该损坏记录之后仍有字节）：判定为 **文件中间损坏**，返回 **`KV_ERR_CORRUPT`** 且拒绝截断！
+    - 仅当 `record_end == file_size`（确为文件最末尾单条撕裂记录）：标记 `truncated = true` 安全截断。
 6. 校验通过后回放至 `kv_dict_t`，推进 `last_good_offset`。
-7. 若因撕裂提前中止，执行 **`ftruncate(wal->fd, last_good_offset)`** 将受损尾部精准裁切，再 `lseek` 至 `last_good_offset`
-   ，确保后续追加写入无缝衔接、绝不污染日志流！
+7. 仅当 `truncated == true` 时才执行 **`ftruncate(wal->fd, last_good_offset)`** 精准裁切受损尾部并 `lseek` 至
+   `last_good_offset` 衔接后续追加写！
 
-### 4.4 WAL 压缩重写（`BGREWRITE`）与 Linux COW 快照原理
+### 4.4 WAL 同步原子压缩（`BGREWRITE`）与 Linux COW 快照演进
 
-随着对同一 Key 反复执行 `SET` 与 `DEL`，WAL 文件会无限膨胀，拖慢重启恢复速度。 **WAL 压缩（Compaction）**
+随着对同一 Key 反复执行 `SET` 与 `DEL`，WAL 文件会无限膨胀，拖慢重启恢复速度。**WAL 压缩（Compaction）**
 仅需把当前内存中存活且未过期的最终状态导出为一份全新的最小化 WAL。
+
+> **实现说明**：尽管命令名沿用了 Redis 的 `BGREWRITE`，`craft-kv` 当前单线程教学版执行的是**同步原子压缩（synchronous
+> atomic compaction）**——执行期间会短暂暂停事件循环，并不会 `fork()` 子进程（下文第 2 节为大数据量下的 COW 演进设计思路）。
 
 #### 崩溃安全原子替换四步曲（`kv_wal_compact`）
 
 ```
-  1. open("craft-kv.wal.tmp.<pid>", O_CREAT|O_TRUNC)  -->  遍历 kv_dict 写出所有存活 Key
+  1. mkostemp("...XXXXXX", O_CLOEXEC) [0600 权限]      -->  遍历 kv_dict 写出所有存活 Key
   2. fsync(tmp_fd) + close(tmp_fd)                     -->  确保临时文件数据 100% 落盘
-  3. rename("craft-kv.wal.tmp.<pid>", "craft-kv.wal")  -->  POSIX 原子目录项替换（要么旧完整，要么新完整）
-  4. fsync(parent_dir_fd)                              -->  确保目录项变更本身持久化，防止掉电回滚
+  3. rename(tmp_path, wal->path)                       -->  POSIX 原子目录项替换（要么旧完整，要么新完整）
+  4. fsync(parent_dir_fd) + 重开新文件并重新 flock()    -->  目录项持久化；若重开失败则置 wal->fd = -1 拒绝继续写旧 inode！
 ```
 
 #### 大数据量下的 `fork()` Copy-on-Write (COW) 后台重写演进
@@ -327,8 +330,9 @@ Cache 命中率）与内核协议栈拷贝**。
 }
 ```
 
-> **工程落地点拨**：在 `projects/craft-kv/` 的教学核心版中，`kv_wal_compact()` 直接实现了 **四步崩溃安全原子替换**
-> （临时文件写出 + `fsync` + 原子 `rename` + 父目录 `fsync`），无并发竞态且单元测试可确定性验证；而在大数据量场景下，只需外挂上述
+> **工程落地点拨**：在 `projects/craft-kv/` 的核心实现中，`kv_wal_compact()` 直接实现了**同步四步崩溃安全原子替换**
+> （`mkostemp` `0600` 临时文件写出 + `fsync` + 原子 `rename` + 父目录 `fsync` +
+> 重开加锁校验），无并发竞态且单元测试可确定性验证（执行期间会短暂暂停事件循环）；而在大数据量场景下，只需外挂上述
 > `fork()` + Rewrite Buffer 状态机即可平滑升级为完全非阻塞的异步 `BGREWRITE`。
 
 ---

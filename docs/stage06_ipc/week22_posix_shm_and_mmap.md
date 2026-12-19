@@ -1,7 +1,7 @@
 # 阶段六（第 22 周）：POSIX 共享内存、`mmap` 零拷贝物理页映射与跨进程 ABI 安全
 
 > **模块目标**：透彻理解 Linux `/dev/shm` tmpfs 与 MMU 页表共享机制，掌握 `shm_open` -> `ftruncate` ->
-> `mmap(MAP_SHARED)` -> `shm_unlink` 完整生命周期，并建立工业级跨进程共享内存 ABI 设计规范。
+> `mmap(MAP_SHARED)` -> `shm_unlink` 完整生命周期，并建立严格的跨进程共享内存 ABI 设计规范。
 
 ---
 
@@ -105,17 +105,17 @@ POSIX 共享内存标准 API 极度简洁，仅由 4 个核心操作构成：
 
 #### 陷阱 1：忘记 `ftruncate()` 触发 `SIGBUS`（总线错误）
 
-新创建的 `/dev/shm` 文件长度为 **0 字节**。即使 `mmap()` 传入了 `map_size = 1'310'976`
-并返回成功，只要你的代码第一次解引用该指针，内核缺页处理发现偏移量超出了底层 tmpfs 文件的实际大小，会立刻向进程发送 **
-`SIGBUS`** 杀死进程！
+新创建的 `/dev/shm` 文件长度为 **0 字节**。即使 `mmap()` 传入了 `map_size = 1'573'120`
+并返回成功，只要你的代码第一次解引用该指针，内核缺页处理发现偏移量超出了底层 tmpfs 文件的实际大小，会立刻向进程发送
+**`SIGBUS`** 杀死进程！
 
 - **创建方**必须先 `ftruncate(fd, (off_t)map_size)`。
 - **接入方**必须先 `fstat(fd, &st)` 确认 `(size_t)st.st_size >= expected_size` 再映射。
 
 #### 陷阱 2：`MAP_PRIVATE` vs `MAP_SHARED`
 
-- `MAP_PRIVATE` 开启写时拷贝（Copy-on-Write）：你写入的数据只会复制到当前进程的私有匿名页， **对端进程永远看不到任何变化**！
-- 进程间共享内存 **必须**使用 **`MAP_SHARED`**！
+- `MAP_PRIVATE` 开启写时拷贝（Copy-on-Write）：你写入的数据只会复制到当前进程的私有匿名页，**对端进程永远看不到任何变化**！
+- 进程间共享内存**必须**使用 **`MAP_SHARED`**！
 
 #### 陷阱 3：`shm_unlink()` 的引用计数语义与残留清理
 
@@ -125,7 +125,7 @@ POSIX 共享内存标准 API 极度简洁，仅由 4 个核心操作构成：
 - **但是已经 `mmap()` 的进程不会受影响！** 内核会保持底层 tmpfs inode 和物理内存页有效，直到最后一个映射了该区域的进程调用
   `munmap()` 或退出，内核才真正释放这片物理内存。
 - **残留风险**：如果创建方进程被 `kill -9`（`SIGKILL`）强杀，信号处理函数无法执行，`/dev/shm/craft_shm_logger`
-  将永久残留在内存中直到系统重启或人工清理！因此生产守护进程需提供强制清理启动选项或巡检工具。
+  将永久残留在内存中直到系统重启或人工清理！因此守护进程需提供强制清理启动选项（`--force`）或巡检工具。
 
 ---
 
@@ -188,18 +188,22 @@ static_assert(offsetof(demo_shm_header_t, ready) == 16U);
 #endif // CRAFT_SHM_ABI_DEMO_H
 ```
 
-### 铁律 4：魔数（Magic）+ 版本号（Version）+ 结构体尺寸三校验
+### 铁律 4：魔数（Magic）+ 版本号（Version）+ 完整 ABI 尺寸校验
 
-接入方 `mmap()` 之后，第一时间验证：
+接入方 `fstat()` 后还必须先检查 `S_ISREG(st.st_mode)` 确认目标是普通文件，再在 `mmap()` 之后第一时间验证：
 
-1. `hdr->magic == SHM_RING_MAGIC`（确认没有连错其他服务的共享内存）。
+1. `hdr->magic == SHM_RING_MAGIC`（`0x5348'4D4CU`，**非回文魔数**，在字节序错配时会直接失配，兼作端序校验！）。
 2. `hdr->version == SHM_RING_VERSION`（确认协议版本一致，杜绝灰度升级期 ABI 错位）。
-3. `hdr->capacity == SHM_RING_CAPACITY && hdr->slot_size == sizeof(shm_log_slot_t)`（确认编译参数与槽位大小完全匹配）。
+3.
+`hdr->capacity == SHM_RING_CAPACITY && hdr->slot_size == sizeof(shm_log_slot_t) && hdr->header_size == sizeof(shm_ring_header_t) && hdr->msg_max == SHM_LOG_MSG_MAX`
+（确认编译参数、头部总大小与消息上限完全匹配）。
 
 ### 铁律 5：发布-订阅 `ready` 握手位消除初始化竞态
 
-创建方先完整初始化所有元数据与队列槽位， **最后一步**以 `memory_order_release` 将 `hdr->ready` 置为 `1`；接入方以
-`memory_order_acquire` 确认 `hdr->ready == 1` 后再读取其余字段。这保证了客户端永远不会看到“初始化了一半”的共享内存！
+创建方先完整初始化所有元数据与队列槽位，**最后一步**以 `memory_order_release` 将 `hdr->ready` 置为 `1`；接入方以
+`memory_order_acquire` 确认 `hdr->ready == 1` 后再读取其余字段。同时注意冷启动竞争：创建方在 `O_CREAT | O_EXCL` +
+`ftruncate()` 完成后、写入 `ready = 1` 之前，`shm_ring_open()` 绝不能对尚未发布就绪的头部调用 `atomic_init()`，而必须自旋等待
+`atomic_load_explicit(&hdr->ready, memory_order_acquire) == 1U`！
 
 ---
 

@@ -8,6 +8,7 @@ Checks: >-
   readability-braces-around-statements,
   -bugprone-easily-swappable-parameters,
   -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
+HeaderFilterRegex: '^(?!/(usr|opt)/).*'
 WarningsAsErrors: ''
 FormatStyle: none
 ...

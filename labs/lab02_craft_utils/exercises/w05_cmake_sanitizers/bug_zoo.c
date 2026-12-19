@@ -6,7 +6,7 @@
 /*
  * Sanitizers 实战靶场：按命令行参数分别触发 4 类经典 C 缺陷
  * 编译命令：
- *   gcc -std=c23 -Wall -Wextra -pedantic -g -O1 \
+ *   gcc-14 -std=c23 -Wall -Wextra -pedantic -g -O1 \
  *       -fsanitize=address,undefined -fno-omit-frame-pointer \
  *       bug_zoo.c -o /tmp/bug_zoo
  * 运行示例：

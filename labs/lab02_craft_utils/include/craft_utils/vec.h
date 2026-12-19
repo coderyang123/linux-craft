@@ -63,7 +63,15 @@ void craft_vec_clear(craft_vec_t* v);
 
 void craft_vec_free(craft_vec_t* v);
 
-/* Pure ISO C23 typeof/typeof_unqual type-safe convenience macros */
+/*
+ * Pure ISO C23 typeof/typeof_unqual type-safe convenience macros.
+ *
+ * Caveats:
+ *   - Backing storage comes from realloc(), so elements must satisfy
+ *     alignof(T) <= alignof(max_align_t).
+ *   - Runtime type checking validates sizeof(T) only (distinct types with the
+ *     same byte size, such as int and float, are not distinguished).
+ */
 
 #define CRAFT_VEC_INIT(vec_ptr, T, init_cap) \
     craft_vec_init((vec_ptr), sizeof(T), (init_cap))
@@ -74,8 +82,18 @@ void craft_vec_free(craft_vec_t* v);
 #define CRAFT_VEC_SET(vec_ptr, idx, val) \
     craft_vec_set_sized((vec_ptr), (idx), (typeof_unqual(val)[1]){ (val) }, sizeof(val))
 
-#define CRAFT_VEC_POP(vec_ptr, out_ptr) \
-    craft_vec_pop_sized((vec_ptr), (out_ptr), sizeof(*(out_ptr)))
+/* vec_ptr should be a side-effect-free pointer expression; out_ptr may be nullptr. */
+#define CRAFT_VEC_POP(vec_ptr, out_ptr)                                           \
+    craft_vec_pop_sized(                                                          \
+        (vec_ptr),                                                                \
+        (out_ptr),                                                                \
+        _Generic((out_ptr),                                                       \
+            typeof(nullptr): ((vec_ptr) != nullptr ? (vec_ptr)->elem_size : 0),   \
+            void*: ((vec_ptr) != nullptr ? (vec_ptr)->elem_size : 0),             \
+            default: sizeof(*_Generic((out_ptr),                                  \
+                typeof(nullptr): (const uint8_t*)nullptr,                         \
+                void*: (const uint8_t*)nullptr,                                   \
+                default: (out_ptr)))))
 
 #define CRAFT_VEC_AT(vec_ptr, T, idx) \
     ((typeof(T) *)craft_vec_at_sized((vec_ptr), (idx), sizeof(T)))

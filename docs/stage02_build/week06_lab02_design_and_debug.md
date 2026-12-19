@@ -32,7 +32,7 @@ cmake --build build-asan --target test_craft_utils -j
 ctest --test-dir build -R lab02_m1_err --output-on-failure -V
 ```
 
-接下来，按顺序逐个攻克 5 个 Milestone： **读头文件 -> 读任务契约 -> 写代码 -> 跑绿 Debug 测试 -> 跑绿 ASan 测试 -> 对照
+接下来，按顺序逐个攻克 5 个 Milestone：**读头文件 -> 读任务契约 -> 写代码 -> 跑绿 Debug 测试 -> 跑绿 ASan 测试 -> 对照
 `solutions/` 复盘**！
 
 ---
@@ -93,23 +93,23 @@ ctest --test-dir build -R lab02_m1_err --output-on-failure -V
     1. 若 `s->data == nullptr`，必有 `s->len == 0 && s->cap == 0`（允许直接 `craft_str_t s = {};` 后无需 `init` 就能直接
        `append`）。
     2. 若 `s->data != nullptr`，必有 `s->len < s->cap` 且 `s->data[s->len] == '\0'`（随时 `O(1)` 转为合法 C 字符串）。
-    3. 扩容采用 **2 倍几何增长**（初始最小容量 `CRAFT_STR_MIN_CAP = 32`），让连续追加的均摊复杂度保持 $O (1)$。
+    3. 扩容采用 **2 倍几何增长**（初始最小容量 `CRAFT_STR_MIN_CAP = 32`），让连续追加的均摊复杂度保持 $O(1)$。
 - **最容易踩坑的 5 个边界条件**：
     1. **防整数溢出统一使用 C23 `<stdckdint.h>`**：
-        - `craft_str_reserve(s, min_len)` 计算 `required = min_len + 1`（含 `'\0'`）时，用
-          `if (ckd_add(&required, min_len, (size_t)1)) return CRAFT_ERR_OVERFLOW;`；
-        - 倍增循环 `while (new_cap < required)` 里，乘 2 时用
-          `size_t doubled = 0; if (ckd_mul(&doubled, new_cap, (size_t)2)) { new_cap = required; break; } new_cap = doubled;`；
-        - `craft_str_append_n` 计算新长度时同样用 `ckd_add(&new_len, s->len, n)` 防溢出。
+         - `craft_str_reserve(s, min_len)` 计算 `required = min_len + 1`（含 `'\0'`）时，用
+           `if (ckd_add(&required, min_len, (size_t)1)) return CRAFT_ERR_OVERFLOW;`；
+         - 倍增循环 `while (new_cap < required)` 里，乘 2 时用
+           `size_t doubled = 0; if (ckd_mul(&doubled, new_cap, (size_t)2)) { new_cap = required; break; } new_cap = doubled;`；
+         - `craft_str_append_n` 计算新长度时同样用 `ckd_add(&new_len, s->len, n)` 防溢出。
     2. **安全 `realloc`**：必须用临时变量接收 `realloc(s->data, new_cap)`，失败返回 `CRAFT_ERR_NOMEM` 且不破坏原 `s->data`
        ；如果是首次分配（原 `s->data == nullptr`），别忘写 `grown[0] = '\0'`！
     3. **`craft_str_append_fmt` 必须用 `va_start(args)` + `va_copy` 两段探测**：
-        - 第 1 次用 `args_copy` 调 `vsnprintf(nullptr, 0, fmt, args_copy)` 算出所需字节数 `needed`，立刻
-          `va_end(args_copy)`；
-        - 校验 `needed < 0`（返回 `CRAFT_ERR_IO`）、`needed == 0`（返回 `CRAFT_OK`）、用 `ckd_add` 检查长度溢出并
-          `craft_str_reserve(s, new_len)`；
-        - 第 2 次用原始 `args` 调 `vsnprintf(s->data + s->len, add_len + 1, fmt, args)`，最后 `va_end(args)`。 **注意：每一个提前
-          `return` 分支前都不能漏掉 `va_end(args)`！**
+         - 第 1 次用 `args_copy` 调 `vsnprintf(nullptr, 0, fmt, args_copy)` 算出所需字节数 `needed`，立刻
+           `va_end(args_copy)`；
+         - 校验 `needed < 0`（返回 `CRAFT_ERR_IO`）、`needed == 0`（返回 `CRAFT_OK`）、用 `ckd_add` 检查长度溢出并
+           `craft_str_reserve(s, new_len)`；
+         - 第 2 次用原始 `args` 调 `vsnprintf(s->data + s->len, add_len + 1, fmt, args)`，最后 `va_end(args)`。**注意：每一个提前
+           `return` 分支前都不能漏掉 `va_end(args)`！**
     4. **`craft_str_slice_eq` 越界检查**：用
        `size_t end = 0; if (ckd_add(&end, offset, len) || end > s->len) return false;` 一步防溢出又防越界。
     5. **`clear` vs `free`**：`craft_str_clear` 只把 `len` 归零并写 `data[0] = '\0'`， **保留已申请的 `cap`** 以便复用；
@@ -130,12 +130,12 @@ ctest --test-dir build -R lab02_m1_err --output-on-failure -V
     1. `v->data` 类型是 `uint8_t *`，第 `index` 个元素的首字节地址是 `v->data + (index * v->elem_size)`。用 `memcpy` 读写
        `v->elem_size` 字节，绝不对 `void *` 做算术。
     2. `craft_vec_reserve` 用 `<stdckdint.h>` 守住两重溢出防线：
-        - 容量倍增时用 `ckd_mul(&doubled, new_cap, (size_t)2)` 防溢出；
-        - 计算字节总数时用 `if (ckd_mul(&total_bytes, new_cap, v->elem_size)) return CRAFT_ERR_OVERFLOW;`。
+         - 容量倍增时用 `ckd_mul(&doubled, new_cap, (size_t)2)` 防溢出；
+         - 计算字节总数时用 `if (ckd_mul(&total_bytes, new_cap, v->elem_size)) return CRAFT_ERR_OVERFLOW;`。
     3. **`*_sized` 包装函数的作用**：检查传入的 `elem_size == v->elem_size`，宽度不一致就拒绝操作（返回
        `CRAFT_ERR_INVALID_ARG` 或 `nullptr`）。这正是测试里往 `int` 数组里塞 `double` 会被精准拦截的原因！
-    4. **`craft_vec_pop` 允许 `out_elem == nullptr`**（表示只弹出丢弃元素，不拷出）；空容器 `pop` 返回
-       `CRAFT_ERR_OUT_OF_RANGE`。
+    4. **`craft_vec_pop` 与 `CRAFT_VEC_POP` 均支持 `out_elem == nullptr`**（表示只弹出丢弃元素，不拷出；宏内部通过
+       `_Generic` 兼容 `typeof(nullptr)` 与 `void *`）；空容器 `pop` 返回 `CRAFT_ERR_OUT_OF_RANGE`。
     5. **`craft_vec_data_sized`**：当 `v == nullptr || v->elem_size != elem_size || v->len == 0` 时返回 `nullptr`，确保
        `CRAFT_VEC_FOREACH` 遍历空数组时零迭代且不触碰空指针算术。
 - **验收命令**：
@@ -155,20 +155,23 @@ ctest --test-dir build -R lab02_m1_err --output-on-failure -V
        `OFF` / `ON`）、`stream`（默认 `nullptr`，输出时回落为 `stderr`）。记住： **不要暴露任何非 `static` 辅助函数**，稍后用
        `nm` 检查！
     2. **毫秒级 ISO-8601 时间戳**：
-        - `clock_gettime(CLOCK_REALTIME, &ts)` 获取秒与纳秒；
-        - 用 **线程安全的 `localtime_r(&ts.tv_sec, &tm_now)`**（绝不使用返回静态缓冲区的非线程安全 `localtime`！）配合
-          `strftime(..., "%Y-%m-%dT%H:%M:%S", &tm_now)`，再加上毫秒 `ts.tv_nsec / 1'000'000L`。
+         - `clock_gettime(CLOCK_REALTIME, &ts)` 获取秒与纳秒；
+         - 用 **线程安全的 `localtime_r(&ts.tv_sec, &tm_now)`**（绝不使用返回静态缓冲区的非线程安全 `localtime`！）配合
+           `strftime(..., "%Y-%m-%dT%H:%M:%S", &tm_now)`，再加上毫秒 `ts.tv_nsec / 1'000'000L`。
     3. **自动彩色检测与 ANSI 颜色码**：
-        - `AUTO` 模式下通过 `isatty(fileno(out)) == 1` 判断输出是否连到终端（重定向到文件或 `fmemopen` 内存流时自动关闭颜色转义符）。
-        - 颜色映射：`TRACE`=`\033[90m`，`DEBUG`=`\033[36m`，`INFO`=`\033[32m`，`WARN`=`\033[33m`，`ERROR`=`\033[31m`，`FATAL`=
-          `\033[1;31m`，重置常量使用 `static constexpr char ANSI_RESET[] = "\033[0m";`。
+         - `AUTO` 模式下通过 `isatty(fileno(out)) == 1` 判断输出是否连到终端（重定向到文件或 `fmemopen` 内存流时自动关闭颜色转义符）。
+         - 颜色映射：`TRACE`=`\033[90m`，`DEBUG`=`\033[36m`，`INFO`=`\033[32m`，`WARN`=`\033[33m`，`ERROR`=`\033[31m`，
+           `FATAL`=
+           `\033[1;31m`，重置常量使用 `static constexpr char ANSI_RESET[] = "\033[0m";`。
     4. **精确输出格式（单测会断言匹配）**：
-        - 截取文件名 basename：用 C23 const-preserving `strrchr(file, '/')`，取 `slash ? slash + 1 : file`。
-        - 彩色：`%s.%03d %s[%-5s]%s %s:%d: `（注意 `[%-5s]` 左对齐占 5 格，所以 `INFO` 输出为 `[INFO ]`，`WARN` 输出为
-          `[WARN ]`）；
-        - 无色：`%s.%03d [%-5s] %s:%d: `；
-        - 用 `flockfile(out)` / `funlockfile(out)` 包裹整行输出（含 `va_start(args)` + `vfprintf(out, fmt, args)` +
-          `va_end(args)` + `fputc('\n', out)` + `fflush(out)`），保证多线程并发打日志不会半行交错！
+         - 截取文件名 basename：使用 `strrchr(file, '/')`，取 `slash ? slash + 1 : file`（注：WG14 N3020 const-preserving
+           `strrchr` 需 **glibc 2.43+**；在 Ubuntu 24.04 glibc 2.39 下返回 `char *`，接收变量请显式标注
+           `const char *slash`）。
+         - 彩色：`%s.%03d %s[%-5s]%s %s:%d: `（注意 `[%-5s]` 左对齐占 5 格，所以 `INFO` 输出为 `[INFO ]`，`WARN` 输出为
+           `[WARN ]`）；
+         - 无色：`%s.%03d [%-5s] %s:%d: `；
+         - 参考实现使用 `static pthread_mutex_t g_log_mutex` 保护全局日志配置与写入临界区（同时配合 `flockfile(out)` /
+           `funlockfile(out)` 包裹整行输出与 `fflush(out)`），确保多线程并发打日志不会产生配置竞态或半行交错！
 - **验收命令**：
   ```bash
   cmake --build build --target test_craft_utils -j && ctest --test-dir build -R lab02_m4_log --output-on-failure -V
@@ -183,25 +186,32 @@ ctest --test-dir build -R lab02_m1_err --output-on-failure -V
 - **核心设计要点**：
     1. **零堆分配（Borrowed 视图）**：所有 `opt->value`、`result->positionals[k]`、`result->error_arg` 全部直接指向 `argv`
        里的现有字符串（或子串偏移），不调一次 `malloc`！
-    2. **解析前先重置状态**：校验 `argc`/`argv`/`opts` 合法性后，先将所有
-       `opts[i].present = false; opts[i].value = nullptr;`，若 `result != nullptr` 则
-       `*result = (craft_cli_result_t){};`。
+    2. **预校验后再重置提交**：先校验 `argc`/`argv`/`opts` 合法性，完成预校验后才将
+       `opts[i].present = false; opts[i].value = nullptr;` 及 `*result = (craft_cli_result_t){};` 重置并写入最终解析结果（详见第
+       4 条两遍原子提交）。
     3. **从 `i = 1` 遍历 `argv[i]`，按 4 条规则处理状态机**：
-        - **已进入 `end_of_opts` 模式**：无条件作为位置参数压入 `result->positionals`（超过 `CRAFT_CLI_MAX_POSITIONALS` 返回
-          `CRAFT_ERR_OVERFLOW` 并记录 `result->error_arg = arg`）。
-        - **遇到 `"--"`**：设置 `end_of_opts = true` 并跳过，后续参数全算位置参数。
-        - **长选项**（`arg[0] == '-' && arg[1] == '-' && arg[2] != '\0'`）：
-            - 用 C23 const-preserving `strchr(arg + 2, '=')` 切分选项名长度 `name_len`；
-            - 找不到选项 -> `error_arg = arg`，返回 `CRAFT_ERR_NOT_FOUND`；
-            - 若是 `CRAFT_CLI_FLAG`：带了 `=` 返回 `CRAFT_ERR_SYNTAX`，否则置 `present = true`；
-            - 若是 `CRAFT_CLI_VALUE`：带 `=` 取 `eq + 1`，否则消费下一个参数 `argv[++i]`（若已到末尾 `i + 1 >= argc` 返回
-              `CRAFT_ERR_SYNTAX`）。
-        - **短选项**（`arg[0] == '-' && arg[1] != '\0' && arg[1] != '-'`）：
-            - 按 `arg[1]` 查找短选项，找不到返回 `CRAFT_ERR_NOT_FOUND`；
-            - `FLAG` 后紧跟多余字符（`arg[2] != '\0'`）返回 `CRAFT_ERR_SYNTAX`；
-            - `VALUE` 支持 `-k=v`（`arg + 3`）、`-kv`（`arg + 2`）以及 `-k v`（`argv[++i]`，缺值返回 `CRAFT_ERR_SYNTAX`）。
-        - **其他参数**：作为位置参数保存。
-    4. **3 个辅助函数**：实现 `craft_cli_find`、`craft_cli_has_flag`、`craft_cli_get_value`，注意把内部辅助函数（如
+         - **已进入 `end_of_opts` 模式**：无条件作为位置参数压入 `result->positionals`（超过 `CRAFT_CLI_MAX_POSITIONALS`
+           返回
+           `CRAFT_ERR_OVERFLOW` 并记录 `result->error_arg = arg`）。
+         - **遇到 `"--"`**：设置 `end_of_opts = true` 并跳过，后续参数全算位置参数。
+         - **长选项**（`arg[0] == '-' && arg[1] == '-' && arg[2] != '\0'`）：
+             - 使用 `strchr(arg + 2, '=')` 切分选项名长度 `name_len`（注：const-preserving `strchr` 属 **glibc 2.43+**
+               标准库特性，Ubuntu 24.04 glibc 2.39 返回 `char *`，请以 `const char *eq` 接收）；
+             - 找不到选项 -> `error_arg = arg`，返回 `CRAFT_ERR_NOT_FOUND`（如 `"--=val"` 因 `name_len == 0` 返回
+               `CRAFT_ERR_NOT_FOUND`）；
+             - 若是 `CRAFT_CLI_FLAG`：带了 `=` 返回 `CRAFT_ERR_SYNTAX`，否则置 `present = true`；
+             - 若是 `CRAFT_CLI_VALUE`：带 `=` 取 `eq + 1`，否则消费下一个参数 `argv[++i]`（若已到末尾 `i + 1 >= argc` 返回
+               `CRAFT_ERR_SYNTAX`）。
+         - **短选项**（`arg[0] == '-' && arg[1] != '\0' && arg[1] != '-'`）：
+             - 按 `arg[1]` 查找短选项，找不到返回 `CRAFT_ERR_NOT_FOUND`；
+             - `FLAG` 后紧跟多余字符（`arg[2] != '\0'`）返回 `CRAFT_ERR_SYNTAX`；
+             - `VALUE` 支持 `-k=v`（`arg + 3`）、`-kv`（`arg + 2`）以及 `-k v`（`argv[++i]`，缺值返回 `CRAFT_ERR_SYNTAX`）。
+         - **其他参数（含裸 `"-"`）**：作为位置参数保存。
+    4. **两遍原子提交（Two-Pass Atomic Commit）与边界契约**：参考实现 `solutions/lab02_craft_utils/src/cli.c` 采用
+       `parse_pass(..., commit=false)` 预校验 + `parse_pass(..., commit=true)` 提交，保证任意解析错误都不会污染 `opts` 与
+       `result->positionals`（仅更新 `result->error_arg`）；同时严格校验 `argc < 0`、`argv == nullptr`、`argv[i] == nullptr`
+       ，并对重复选项采用 last-write-wins 覆盖语义。
+    5. **3 个辅助函数**：实现 `craft_cli_find`、`craft_cli_has_flag`、`craft_cli_get_value`，注意把内部辅助函数（如
        `find_long_opt`、`find_short_opt`、`push_positional`）全部标记为 `static`！
 - **验收命令**：
   ```bash
@@ -212,7 +222,7 @@ ctest --test-dir build -R lab02_m1_err --output-on-failure -V
 
 ## 4. 全量终极验收、符号体检与对照复盘
 
-5 个 Milestone 全部跑绿后，执行这套完整的工业级交付检查：
+5 个 Milestone 全部跑绿后，执行这套完整的工程交付检查：
 
 ```bash
 # 1. 常规 Debug 全量测试

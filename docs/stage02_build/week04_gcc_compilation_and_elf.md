@@ -2,8 +2,8 @@
 
 > **本节学法**
 > ：不要干背概念图！本节用仓库里准备好的极简双文件实验项目 [exercises/w04_elf_lab/](../../labs/lab02_craft_utils/exercises/w04_elf_lab/)（
-> `calc.h` + `calc.c` + `main.c`） **一镜到底**，亲手跑出 `.i`/`.s`/`.o`/ELF/`.a`/`.so`，用 `nm`、`objdump`、`readelf`、`ldd` 和
-> `gdb` 亲眼看到每一条原理的真实字节与地址。
+> `calc.h` + `calc.c` + `main.c`）**一镜到底**，亲手跑出 `.i`/`.s`/`.o`/ELF/`.a`/`.so`，用 `nm`、`objdump`、`readelf`、`ldd` 和
+> `gdb` 亲眼看到每一条原理的真实字节与地址。（注：Ubuntu 24.04 默认 `gcc` 为 13.3，以下命令均显式使用 `gcc-14`。）
 
 先打开并读一遍这 3 个极简文件（总计不到 40 行），记住我们故意在 `calc.c` 里埋下的 5 种符号：
 
@@ -38,20 +38,20 @@ mkdir -p /tmp/w04
 
 ```bash
 # 阶段 1: 预处理（可打开 /tmp/w04/main.i 末尾看看 #include "calc.h" 被完整贴进来了）
-gcc -std=c23 -E labs/lab02_craft_utils/exercises/w04_elf_lab/main.c -o /tmp/w04/main.i
+gcc-14 -std=c23 -E labs/lab02_craft_utils/exercises/w04_elf_lab/main.c -o /tmp/w04/main.i
 tail -n 25 /tmp/w04/main.i
 
 # 阶段 2: 编译为 Intel 风格汇编（试试把 -O0 换成 -O2 对比 helper_bias 是否被直接内联！）
-gcc -std=c23 -O0 -S -masm=intel labs/lab02_craft_utils/exercises/w04_elf_lab/calc.c -o /tmp/w04/calc_O0.s
-gcc -std=c23 -O2 -S -masm=intel labs/lab02_craft_utils/exercises/w04_elf_lab/calc.c -o /tmp/w04/calc_O2.s
+gcc-14 -std=c23 -O0 -S -masm=intel labs/lab02_craft_utils/exercises/w04_elf_lab/calc.c -o /tmp/w04/calc_O0.s
+gcc-14 -std=c23 -O2 -S -masm=intel labs/lab02_craft_utils/exercises/w04_elf_lab/calc.c -o /tmp/w04/calc_O2.s
 cat /tmp/w04/calc_O2.s
 
 # 阶段 3: 分别把两个 .c 汇编成独立的 .o（注意：此时 calc.o 和 main.o 互相不知道对方的存在！）
-gcc -std=c23 -Wall -Wextra -pedantic -g -c labs/lab02_craft_utils/exercises/w04_elf_lab/calc.c -o /tmp/w04/calc.o
-gcc -std=c23 -Wall -Wextra -pedantic -g -c labs/lab02_craft_utils/exercises/w04_elf_lab/main.c -o /tmp/w04/main.o
+gcc-14 -std=c23 -Wall -Wextra -pedantic -g -c labs/lab02_craft_utils/exercises/w04_elf_lab/calc.c -o /tmp/w04/calc.o
+gcc-14 -std=c23 -Wall -Wextra -pedantic -g -c labs/lab02_craft_utils/exercises/w04_elf_lab/main.c -o /tmp/w04/main.o
 
 # 阶段 4: 链接成最终 ELF 可执行文件
-gcc /tmp/w04/main.o /tmp/w04/calc.o -o /tmp/w04/app
+gcc-14 /tmp/w04/main.o /tmp/w04/calc.o -o /tmp/w04/app
 /tmp/w04/app
 ```
 
@@ -225,12 +225,12 @@ gcc /tmp/w04/main.o /tmp/w04/libcalc.a -o /tmp/w04/app_static && /tmp/w04/app_st
 
 ```bash
 # 1. 编译位置无关代码 (-fPIC) 并生成共享库 (-shared)
-gcc -std=c23 -Wall -Wextra -pedantic -fPIC -shared \
+gcc-14 -std=c23 -Wall -Wextra -pedantic -fPIC -shared \
     labs/lab02_craft_utils/exercises/w04_elf_lab/calc.c \
     -o /tmp/w04/libcalc.so
 
 # 2. 链接动态库（但暂不写 RUNPATH）
-gcc -std=c23 -Wall -Wextra -pedantic \
+gcc-14 -std=c23 -Wall -Wextra -pedantic \
     labs/lab02_craft_utils/exercises/w04_elf_lab/main.c \
     -L/tmp/w04 -lcalc -o /tmp/w04/app_so_fail
 
@@ -250,7 +250,7 @@ gcc -std=c23 -Wall -Wextra -pedantic \
 **工程级解法：用 `-Wl,-rpath,'$ORIGIN'` 嵌入相对搜索路径**（`$ORIGIN` 是动态链接器识别的特殊令牌，代表“可执行文件自身所在目录”）：
 
 ```bash
-gcc -std=c23 -Wall -Wextra -pedantic \
+gcc-14 -std=c23 -Wall -Wextra -pedantic \
     labs/lab02_craft_utils/exercises/w04_elf_lab/main.c \
     -L/tmp/w04 -lcalc -Wl,-rpath,'$ORIGIN' \
     -o /tmp/w04/app_so
@@ -319,7 +319,7 @@ readelf -d /tmp/w04/app | grep -E "NEEDED|BIND_NOW|FLAGS"
 `printf@got.plt` 内存里存的地址：
 
 ```bash
-gcc -std=c23 -g -Wl,-z,lazy \
+gcc-14 -std=c23 -g -Wl,-z,lazy \
     labs/lab02_craft_utils/exercises/w04_elf_lab/main.c \
     labs/lab02_craft_utils/exercises/w04_elf_lab/calc.c \
     -o /tmp/w04/app_lazy
@@ -327,10 +327,10 @@ gcc -std=c23 -g -Wl,-z,lazy \
 # 先反汇编看看 .plt 和 .plt.sec 的跳板指令
 objdump -d -M intel -j .plt -j .plt.sec /tmp/w04/app_lazy
 
-# 用 GDB 批处理在两次 printf 处下断点，打印 printf@got.plt 的值！
+# 用 GDB 批处理在两次 printf 处下断点（main.c 第 10 行是注释，两次 printf 分别在第 11、12 行），打印 printf@got.plt 的值！
 gdb -batch \
-  -ex "b main.c:10" \
   -ex "b main.c:11" \
+  -ex "b main.c:12" \
   -ex "run" \
   -ex "echo --- 第 1 次 printf 之前 (GOT 初始值) ---\n" \
   -ex "x/gx &'printf@got.plt'" \
@@ -344,12 +344,12 @@ gdb -batch \
 你会亲眼看到这个震撼的对比（地址前半段在 GDB 禁用 ASLR 后通常固定为 `0x55555555...`）：
 
 ```text
-Breakpoint 1, main () at main.c:10
+Breakpoint 1, main () at main.c:11
 --- 第 1 次 printf 之前 (GOT 初始值) ---
 0x555555558000 <printf@got.plt>:  0x0000555555555030   <-- 指向程序自己的 .plt 解析跳板！
 [1st call] banner=craft-elf-lab magic=0x11223344 sum=17
 
-Breakpoint 2, main () at main.c:11
+Breakpoint 2, main () at main.c:12
 --- 第 1 次 printf 之后 (GOT 已被动态链接器改写!) ---
 0x555555558000 <printf@got.plt>:  0x00007ffff7c60100   <-- 已经被覆写为 libc 的真实地址！
    0x7ffff7c60100 <__printf>:     endbr64

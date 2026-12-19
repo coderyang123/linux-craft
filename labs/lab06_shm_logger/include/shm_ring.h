@@ -22,6 +22,29 @@ uint64_t
 sizeof
 (uint64_t)
 );
+static_assert(sizeof(_Atomic
+uint32_t
+)
+==
+sizeof
+(uint32_t)
+);
+
+/*
+ * Lock-free Vyukov bounded MPSC ring buffer backed by POSIX shared memory.
+ *
+ * Concurrency & failure model:
+ *   - MPSC (single consumer only): multiple threads/processes may call
+ *     shm_ring_try_push() concurrently; at most ONE consumer may call
+ *     shm_ring_try_pop().
+ *   - Producer SIGKILL caveat: if a producer crashes or receives SIGKILL after
+ *     advancing enqueue_pos via CAS and before storing slot->sequence = pos + 1,
+ *     that slot remains at seq == pos forever and the consumer will stall at
+ *     that slot without external lease/timeout recovery.
+ *   - Messages with msg_len >= SHM_LOG_MSG_MAX (256 B) are truncated to
+ *     SHM_LOG_MSG_MAX - 1 (255 B) and NUL-terminated. Embedded '\0' bytes are
+ *     preserved in the ring up to msg_len and sanitized by the daemon writer.
+ */
 
 typedef enum ShmLogLevel : uint8_t
 {
@@ -50,7 +73,8 @@ static_assert(alignof(shm_log_entry_t) == alignof(uint64_t));
 typedef struct
 {
     alignas(SHM_CACHE_LINE_SIZE) _Atomic uint64_t sequence;
-    uint64_t timestamp_ns;
+    /* Keep payload on a distinct cache line from sequence to avoid false sharing. */
+    alignas(SHM_CACHE_LINE_SIZE) uint64_t timestamp_ns;
     int32_t pid;
     uint8_t level;
     uint8_t reserved;
@@ -59,9 +83,10 @@ typedef struct
 } shm_log_slot_t;
 
 static_assert(alignof(shm_log_slot_t) == SHM_CACHE_LINE_SIZE);
-static_assert(sizeof(shm_log_slot_t) == 320U);
+static_assert(sizeof(shm_log_slot_t) == 384U);
 static_assert(sizeof(shm_log_slot_t) % SHM_CACHE_LINE_SIZE == 0U);
 static_assert(offsetof(shm_log_slot_t, sequence) == 0U);
+static_assert(offsetof(shm_log_slot_t, timestamp_ns) == SHM_CACHE_LINE_SIZE);
 
 typedef struct
 {
@@ -70,6 +95,8 @@ typedef struct
     uint32_t capacity;
     uint32_t slot_size;
     _Atomic uint32_t ready;
+    uint32_t header_size;
+    uint32_t msg_max;
     uint32_t header_reserved;
 
     alignas(SHM_CACHE_LINE_SIZE) _Atomic uint64_t enqueue_pos;
@@ -84,6 +111,9 @@ static_assert(offsetof(shm_ring_header_t, enqueue_pos) == SHM_CACHE_LINE_SIZE);
 static_assert(offsetof(shm_ring_header_t, dequeue_pos) == 2U * SHM_CACHE_LINE_SIZE);
 static_assert(offsetof(shm_ring_header_t, dropped_count) == 3U * SHM_CACHE_LINE_SIZE);
 static_assert(offsetof(shm_ring_header_t, slots) == 4U * SHM_CACHE_LINE_SIZE);
+static_assert(sizeof(shm_ring_header_t) ==
+    4U * SHM_CACHE_LINE_SIZE + (size_t)SHM_RING_CAPACITY * sizeof(shm_log_slot_t));
+static_assert(sizeof(shm_ring_header_t) == 1'573'120U);
 
 typedef struct
 {

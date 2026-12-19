@@ -35,6 +35,43 @@
     return true;
 }
 
+[[nodiscard]] static bool parse_strict_long(const char* s,
+                                            bool allow_negative,
+                                            long* out_val)
+{
+    if (s == nullptr || out_val == nullptr || s[0] == '\0')
+    {
+        return false;
+    }
+    size_t start = 0;
+    if (allow_negative && s[0] == '-')
+    {
+        start = 1;
+    }
+    if (s[start] == '\0')
+    {
+        return false;
+    }
+    // Reject leading whitespace, '+', and any non-ASCII-digit character.
+    for (size_t i = start; s[i] != '\0'; ++i)
+    {
+        if (s[i] < '0' || s[i] > '9')
+        {
+            return false;
+        }
+    }
+    errno = 0;
+    char* end = nullptr;
+    constexpr int base_decimal = 10;
+    long val = strtol(s, &end, base_decimal);
+    if (errno != 0 || end == s || *end != '\0')
+    {
+        return false;
+    }
+    *out_val = val;
+    return true;
+}
+
 [[nodiscard]] static bool parse_job_spec(const char* arg, int* out_id)
 {
     if (arg == nullptr || out_id == nullptr)
@@ -42,15 +79,8 @@
         return false;
     }
     const char* p = (arg[0] == '%') ? arg + 1 : arg;
-    if (*p == '\0')
-    {
-        return false;
-    }
-    errno = 0;
-    char* end = nullptr;
-    constexpr int base_decimal = 10;
-    long val = strtol(p, &end, base_decimal);
-    if (errno != 0 || end == p || *end != '\0' || val <= 0 || val > INT_MAX)
+    long val = 0;
+    if (!parse_strict_long(p, false, &val) || val <= 0 || val > INT_MAX)
     {
         return false;
     }
@@ -294,20 +324,16 @@
     printf("%s\n", job->command);
     fflush(stdout);
 
+    memset(job->proc_stopped, 0, sizeof(job->proc_stopped));
+    job->stopped_count = 0;
     job->state = JOB_RUNNING;
     job->notified = false;
 
-    if (ctx->is_interactive)
-    {
-        (void)tcsetpgrp(ctx->tty_fd, job->pgid);
-    }
+    (void)shell_set_foreground_pgrp(ctx, job->pgid);
     if (kill(-job->pgid, SIGCONT) < 0 && errno != ESRCH)
     {
         fprintf(stderr, "myshell: fg: kill(SIGCONT): %s\n", strerror(errno));
-        if (ctx->is_interactive)
-        {
-            (void)tcsetpgrp(ctx->tty_fd, ctx->shell_pgid);
-        }
+        (void)shell_set_foreground_pgrp(ctx, ctx->shell_pgid);
         ctx->last_exit_code = SHELL_EXIT_GENERAL_ERR;
         return SHELL_OK;
     }
@@ -354,6 +380,13 @@
         return SHELL_OK;
     }
 
+    if (job->state == JOB_RUNNING)
+    {
+        printf("myshell: bg: job %d already in background\n", job->job_id);
+        ctx->last_exit_code = SHELL_EXIT_OK;
+        return SHELL_OK;
+    }
+
     if (kill(-job->pgid, SIGCONT) < 0)
     {
         fprintf(stderr, "myshell: bg: kill(SIGCONT): %s\n", strerror(errno));
@@ -361,6 +394,8 @@
         return SHELL_OK;
     }
 
+    memset(job->proc_stopped, 0, sizeof(job->proc_stopped));
+    job->stopped_count = 0;
     job->state = JOB_RUNNING;
     job->notified = false;
     printf("[%d] %s &\n", job->job_id, job->command);
@@ -407,11 +442,8 @@
     int code = ctx->last_exit_code;
     if (cmd->argc == 2)
     {
-        errno = 0;
-        char* end = nullptr;
-        constexpr int base_decimal = 10;
-        long val = strtol(cmd->argv[1], &end, base_decimal);
-        if (errno != 0 || end == cmd->argv[1] || *end != '\0')
+        long val = 0;
+        if (!parse_strict_long(cmd->argv[1], true, &val))
         {
             fprintf(stderr, "myshell: exit: %s: numeric argument required\n",
                     cmd->argv[1]);

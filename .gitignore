@@ -32,3 +32,5 @@ vgcore.*
 /tmp/
 report_*.md
 report_*.json
+perf_artifacts_*/
+labs/lab08_daemon_perf/perf_artifacts_*/

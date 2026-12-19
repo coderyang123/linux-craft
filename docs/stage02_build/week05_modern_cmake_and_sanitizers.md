@@ -2,9 +2,9 @@
 
 > **本节核心问题**：
 > 1. 上周只有 2 个 `.c` 文件，手敲 `gcc` 还能忍；如果项目有 50 个 `.c`、10 个子模块、还要切换 Debug/Release/ASan/UBSan
-     并接入单元测试，怎么管理？
+>    并接入单元测试，怎么管理？
 > 2. C 语言不带运行时数组越界检查和 GC，写错一个字节可能几小时后才在无关位置崩溃——怎么在开发阶段就用编译器和 Sanitizers 把
-     99% 的内存 Bug 抓现行？
+>    99% 的内存 Bug 抓现行？
 
 本节配套的两个实验场全部位于 [exercises/w05_cmake_sanitizers/](../../labs/lab02_craft_utils/exercises/w05_cmake_sanitizers/)。
 
@@ -78,7 +78,7 @@ add_executable(greet_app src/app.c)
 target_link_libraries(greet_app PRIVATE greet)
 ```
 
-- **`PUBLIC`**：`greet` 自己编译需要 `include/`， **所有链接 `greet` 的调用方（`greet_app`）也会自动继承 `-I.../include`**
+- **`PUBLIC`**：`greet` 自己编译需要 `include/`，**所有链接 `greet` 的调用方（`greet_app`）也会自动继承 `-I.../include`**
   ！注意我们根本没给 `greet_app` 写过 `target_include_directories`，但 `app.c` 直接就能 `#include "greet.h"`！
 - **`PRIVATE`**：只作用于当前 Target 自己，不向外污染（比如 `greet` 的内部编译告警或 `src/` 私有头文件，不强加给外部消费者）。
 - **`INTERFACE`**：自己不需要编译（比如纯头文件库），只传递给链接它的消费者。
@@ -141,9 +141,10 @@ src/app.c:1:10: fatal error: greet.h: No such file or directory
   `%rbp`，让 Sanitizer 能极速打印出精准完整的调用栈。
 
 > **立即动手：编译并逐个触发 4 类经典 Bug！**
-> 源码位于 [bug_zoo.c](../../labs/lab02_craft_utils/exercises/w05_cmake_sanitizers/bug_zoo.c)：
+> 源码位于 [bug_zoo.c](../../labs/lab02_craft_utils/exercises/w05_cmake_sanitizers/bug_zoo.c)（Ubuntu 24.04 默认 `gcc` 为
+> 13.3，请显式使用 `gcc-14`）：
 > ```bash
-> gcc -std=c23 -Wall -Wextra -pedantic -Werror -g -O1 \
+> gcc-14 -std=c23 -Wall -Wextra -pedantic -Werror -g -O1 \
 >     -fsanitize=address,undefined -fno-omit-frame-pointer \
 >     labs/lab02_craft_utils/exercises/w05_cmake_sanitizers/bug_zoo.c \
 >     -o /tmp/w05_cmake/bug_zoo
@@ -162,10 +163,11 @@ src/app.c:1:10: fatal error: greet.h: No such file or directory
 ```text
 ERROR: AddressSanitizer: heap-buffer-overflow on address 0x502000000020
 WRITE of size 1 at 0x502000000020 thread T0
-    #0 ... in trigger_heap_overflow .../bug_zoo.c:27         <-- 案发现场：第 27 行写入了 1 字节
+    #0 ... in trigger_heap_overflow .../bug_zoo.c:29         <-- 案发现场：第 29 行写入了 1 字节
+    #1 ... in main .../bug_zoo.c:94                          <-- main 第 94 行调用 trigger_heap_overflow()
 0x502000000020 is located 0 bytes after 16-byte region [0x502000000010,0x502000000020)
 allocated by thread T0 here:
-    #1 ... in trigger_heap_overflow .../bug_zoo.c:22         <-- 这块 16B 内存最初在哪 malloc 的
+    #1 ... in trigger_heap_overflow .../bug_zoo.c:23         <-- 这块 16B 内存最初在第 23 行 malloc(N)
 Shadow bytes around the buggy address:
 =>0x502000000000: fa fa 00 00[fa]fa fa fa ...
                   ▲▲ ▲▲ ▲▲ ▲▲ ▲▲
@@ -182,11 +184,13 @@ Shadow bytes around the buggy address:
 ```text
 ERROR: AddressSanitizer: heap-use-after-free on address 0x502000000010
 READ of size 4 at 0x502000000010 thread T0
-    #0 ... in trigger_uaf .../bug_zoo.c:46       <-- 谁在死后读取它（第 46 行）
+    #0 ... in trigger_uaf .../bug_zoo.c:51       <-- 谁在死后读取它（第 51 行）
+    #1 ... in main .../bug_zoo.c:99              <-- main 第 99 行调用 trigger_uaf()
 freed by thread T0 here:
-    #1 ... in release_int .../bug_zoo.c:33       <-- 谁在之前释放了它（第 33 行）
+    #1 ... in release_int .../bug_zoo.c:36       <-- 谁在之前 free(q) 释放了它（第 36 行）
+    #2 ... in trigger_uaf .../bug_zoo.c:49       <-- trigger_uaf 第 49 行调用 release_int(p)
 previously allocated by thread T0 here:
-    #1 ... in trigger_uaf .../bug_zoo.c:37       <-- 它最初在哪申请的（第 37 行）
+    #1 ... in trigger_uaf .../bug_zoo.c:41       <-- 它最初在第 41 行 malloc 申请的
 =>0x502000000000: fa fa[fd]fa fa fa ...          <-- [fd] = Freed heap region!
 ```
 
@@ -198,7 +202,8 @@ ASan 一次性把**“出生 -> 死亡 -> 诈尸”三条完整调用栈**拍在
 ERROR: LeakSanitizer: detected memory leaks
 Direct leak of 64 byte(s) in 1 object(s) allocated from:
     #0 ... in malloc ...
-    #1 ... in trigger_leak .../bug_zoo.c:50
+    #1 ... in trigger_leak .../bug_zoo.c:56
+    #2 ... in main .../bug_zoo.c:104
 SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1 allocation(s).
 ```
 
@@ -208,15 +213,16 @@ SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1 allocation(s).
 #### 报告 4：有符号整数溢出 (`signed-overflow`)
 
 ```text
-.../bug_zoo.c:60:14: runtime error: signed integer overflow: 1 + 2147483647 cannot be represented in type 'int'
-    #0 ... in add_signed .../bug_zoo.c:60
-    #1 ... in trigger_signed_overflow .../bug_zoo.c:66
+.../bug_zoo.c:68:14: runtime error: signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'
+    #0 ... in add_signed .../bug_zoo.c:68
+    #1 ... in trigger_signed_overflow .../bug_zoo.c:75
+    #2 ... in main .../bug_zoo.c:109
 ```
 
 加上 `UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`，UBSan 不仅报行号，还会打印堆栈并立刻以非零状态码退出（避免测试误判通过）。
 
-> **重要提醒**：Sanitizers 仅用于 Debug/测试/压测排查，性能开销约 2x 且消耗更多虚拟内存； **ASan 与 TSan（线程竞态检测，第 5
-阶段用）不能同时开启**。正式发布构建（`-DCMAKE_BUILD_TYPE=Release`）不带 Sanitizer，享受 100% 原生零开销性能。
+> **重要提醒**：Sanitizers 仅用于 Debug/测试/压测排查，性能开销约 2x 且消耗更多虚拟内存；**ASan 与 TSan（线程竞态检测，第 5
+> 阶段用）不能同时开启**。正式发布构建（`-DCMAKE_BUILD_TYPE=Release`）不带 Sanitizer，享受 100% 原生零开销性能。
 
 ### 3.3 第三道防线：静态分析 `clang-tidy-19`
 
@@ -232,7 +238,8 @@ clang-tidy-19 -p build labs/lab02_craft_utils/src/*.c
 ```
 
 > **说明**：输出末尾若出现 `Suppressed N warnings (N in non-user code)`，表示系统头文件 `/usr/include/...`
-> 的无关噪音已被自动屏蔽，只要你的 `.c`/`.h` 没有告警即算通过。此外，仓库 `.clang-tidy` 已关闭不适用于 Linux glibc 的 Annex K
+> 的无关噪音已被自动屏蔽，只要你的 `.c`/`.h` 没有告警即算通过。此外，仓库 `.clang-tidy` 已关闭不适用于 Linux glibc 的 Annex
+> K
 > 检查（`DeprecatedOrUnsafeBufferHandling`，glibc 明确不实现 `memcpy_s`）以及对 C 惯用签名误报过多的
 > `easily-swappable-parameters`。
 

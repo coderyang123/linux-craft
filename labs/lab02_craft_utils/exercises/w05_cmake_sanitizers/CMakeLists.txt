@@ -18,7 +18,7 @@ target_include_directories(greet
 
 target_compile_options(greet
         PRIVATE
-        -Wall -Wextra -Wpedantic
+        -Wall -Wextra -pedantic -g
 )
 
 add_executable(greet_app
@@ -32,7 +32,7 @@ target_link_libraries(greet_app
 
 target_compile_options(greet_app
         PRIVATE
-        -Wall -Wextra -Wpedantic
+        -Wall -Wextra -pedantic -g
 )
 
 include(CTest)

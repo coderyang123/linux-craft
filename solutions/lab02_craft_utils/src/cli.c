@@ -68,51 +68,48 @@ static enum CraftErr push_positional(craft_cli_result_t* result, const char* arg
     return CRAFT_OK;
 }
 
-enum CraftErr craft_cli_parse(
+static enum CraftErr parse_pass(
     int argc,
     char* const argv[],
     craft_cli_opt_t* opts,
     size_t opt_count,
-    craft_cli_result_t* result
+    craft_cli_result_t* result,
+    bool commit
 )
 {
-    if (argc < 0 || (argc > 0 && argv == nullptr))
-    {
-        return CRAFT_ERR_INVALID_ARG;
-    }
-    if (opts == nullptr && opt_count > 0)
-    {
-        return CRAFT_ERR_INVALID_ARG;
-    }
-
-    for (size_t i = 0; i < opt_count; ++i)
-    {
-        opts[i].present = false;
-        opts[i].value = nullptr;
-    }
-    if (result != nullptr)
-    {
-        *result = (craft_cli_result_t)
-        {
-        };
-    }
-
     bool end_of_opts = false;
+    size_t pos_count = 0;
 
     for (int i = 1; i < argc; ++i)
     {
         const char* arg = argv[i];
         if (arg == nullptr)
         {
+            if (result != nullptr)
+            {
+                result->error_arg = nullptr;
+            }
             return CRAFT_ERR_INVALID_ARG;
         }
 
         if (end_of_opts)
         {
-            auto err = push_positional(result, arg);
-            if (err != CRAFT_OK)
+            if (result != nullptr)
             {
-                return err;
+                if (pos_count >= CRAFT_CLI_MAX_POSITIONALS)
+                {
+                    result->error_arg = arg;
+                    return CRAFT_ERR_OVERFLOW;
+                }
+                if (commit)
+                {
+                    auto err = push_positional(result, arg);
+                    if (err != CRAFT_OK)
+                    {
+                        return err;
+                    }
+                }
+                pos_count += 1;
             }
             continue;
         }
@@ -123,7 +120,7 @@ enum CraftErr craft_cli_parse(
             continue;
         }
 
-        /* Long option: --flag, --key=value, --key value */
+        /* Long option: --flag, --key=value, --key value ("--=val" has name_len == 0 -> NOT_FOUND) */
         if (arg[0] == '-' && arg[1] == '-' && arg[2] != '\0')
         {
             const char* body = arg + 2;
@@ -150,14 +147,20 @@ enum CraftErr craft_cli_parse(
                     }
                     return CRAFT_ERR_SYNTAX;
                 }
-                opt->present = true;
+                if (commit)
+                {
+                    opt->present = true;
+                }
             }
             else
             {
                 if (eq != nullptr)
                 {
-                    opt->present = true;
-                    opt->value = eq + 1;
+                    if (commit)
+                    {
+                        opt->present = true;
+                        opt->value = eq + 1;
+                    }
                 }
                 else
                 {
@@ -169,14 +172,26 @@ enum CraftErr craft_cli_parse(
                         }
                         return CRAFT_ERR_SYNTAX;
                     }
-                    opt->present = true;
-                    opt->value = argv[++i];
+                    if (argv[i + 1] == nullptr)
+                    {
+                        if (result != nullptr)
+                        {
+                            result->error_arg = nullptr;
+                        }
+                        return CRAFT_ERR_INVALID_ARG;
+                    }
+                    const char* val = argv[++i];
+                    if (commit)
+                    {
+                        opt->present = true;
+                        opt->value = val;
+                    }
                 }
             }
             continue;
         }
 
-        /* Short option: -f, -k value, -k=value, -kvalue */
+        /* Short option: -f, -k value, -k=value, -kvalue (bundled flags like -vf -> SYNTAX) */
         if (arg[0] == '-' && arg[1] != '\0' && arg[1] != '-')
         {
             auto opt = find_short_opt(opts, opt_count, arg[1]);
@@ -199,19 +214,28 @@ enum CraftErr craft_cli_parse(
                     }
                     return CRAFT_ERR_SYNTAX;
                 }
-                opt->present = true;
+                if (commit)
+                {
+                    opt->present = true;
+                }
             }
             else
             {
                 if (arg[2] == '=')
                 {
-                    opt->present = true;
-                    opt->value = arg + 3;
+                    if (commit)
+                    {
+                        opt->present = true;
+                        opt->value = arg + 3;
+                    }
                 }
                 else if (arg[2] != '\0')
                 {
-                    opt->present = true;
-                    opt->value = arg + 2;
+                    if (commit)
+                    {
+                        opt->present = true;
+                        opt->value = arg + 2;
+                    }
                 }
                 else
                 {
@@ -223,22 +247,93 @@ enum CraftErr craft_cli_parse(
                         }
                         return CRAFT_ERR_SYNTAX;
                     }
-                    opt->present = true;
-                    opt->value = argv[++i];
+                    if (argv[i + 1] == nullptr)
+                    {
+                        if (result != nullptr)
+                        {
+                            result->error_arg = nullptr;
+                        }
+                        return CRAFT_ERR_INVALID_ARG;
+                    }
+                    const char* val = argv[++i];
+                    if (commit)
+                    {
+                        opt->present = true;
+                        opt->value = val;
+                    }
                 }
             }
             continue;
         }
 
-        /* Positional argument */
-        auto err = push_positional(result, arg);
-        if (err != CRAFT_OK)
+        /* Positional argument (includes bare "-") */
+        if (result != nullptr)
         {
-            return err;
+            if (pos_count >= CRAFT_CLI_MAX_POSITIONALS)
+            {
+                result->error_arg = arg;
+                return CRAFT_ERR_OVERFLOW;
+            }
+            if (commit)
+            {
+                auto err = push_positional(result, arg);
+                if (err != CRAFT_OK)
+                {
+                    return err;
+                }
+            }
+            pos_count += 1;
         }
     }
 
     return CRAFT_OK;
+}
+
+/*
+ * Contracts:
+ *   - argc < 0, (argc > 0 && argv == nullptr), argv[i] == nullptr (1 <= i < argc),
+ *     or (opts == nullptr && opt_count > 0) returns CRAFT_ERR_INVALID_ARG.
+ *   - Bare "-" is treated as a positional argument; "--=val" returns CRAFT_ERR_NOT_FOUND.
+ *   - Duplicate options use last-write-wins override semantics.
+ *   - Two-pass atomic commit: errors leave opts and result->positionals untouched
+ *     (only result->error_arg is updated when result != nullptr).
+ */
+enum CraftErr craft_cli_parse(
+    int argc,
+    char* const argv[],
+    craft_cli_opt_t* opts,
+    size_t opt_count,
+    craft_cli_result_t* result
+)
+{
+    if (argc < 0 || (argc > 0 && argv == nullptr))
+    {
+        return CRAFT_ERR_INVALID_ARG;
+    }
+    if (opts == nullptr && opt_count > 0)
+    {
+        return CRAFT_ERR_INVALID_ARG;
+    }
+
+    auto err = parse_pass(argc, argv, opts, opt_count, result, false);
+    if (err != CRAFT_OK)
+    {
+        return err;
+    }
+
+    for (size_t i = 0; i < opt_count; ++i)
+    {
+        opts[i].present = false;
+        opts[i].value = nullptr;
+    }
+    if (result != nullptr)
+    {
+        *result = (craft_cli_result_t)
+        {
+        };
+    }
+
+    return parse_pass(argc, argv, opts, opt_count, result, true);
 }
 
 const craft_cli_opt_t* craft_cli_find(

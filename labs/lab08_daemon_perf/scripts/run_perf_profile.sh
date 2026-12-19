@@ -21,7 +21,8 @@ readonly COLOR_BOLD="\033[1m"
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly LAB_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 readonly REPO_ROOT="$(cd "${LAB_DIR}/../.." && pwd)"
-readonly OUTPUT_DIR="${LAB_DIR}/perf_artifacts_$(date +'%Y%m%d_%H%M%S')"
+readonly OUTPUT_DIR="${LAB_DIR}/perf_artifacts_$(date +'%Y%m%d_%H%M%S')_$$"
+HAS_HW_PMU=0
 
 cleanup() {
     local exit_code=$?
@@ -54,8 +55,12 @@ resolve_perf_arena() {
     fi
 
     local candidates=(
+        "${REPO_ROOT}/build/solutions-relwithdebinfo/bin/perf_arena"
+        "${REPO_ROOT}/cmake-build-relwithdebinfo/bin/perf_arena"
         "${REPO_ROOT}/build/bin/perf_arena"
-        "${REPO_ROOT}/build_lab08/perf_arena"
+        "${REPO_ROOT}/build-lab08/perf_arena"
+        "${REPO_ROOT}/build/solutions-debug/bin/perf_arena"
+        "${REPO_ROOT}/cmake-build-debug/bin/perf_arena"
         "${LAB_DIR}/build/perf_arena"
         "${LAB_DIR}/build/bin/perf_arena"
         "./perf_arena"
@@ -70,21 +75,25 @@ resolve_perf_arena() {
     done
 
     echo -e "${COLOR_RED}[ERROR] 未找到 perf_arena 可执行文件。请先构建 lab08_daemon_perf:${COLOR_RESET}" >&2
-    echo "  cmake -S labs/lab08_daemon_perf -B build_lab08 -DCMAKE_BUILD_TYPE=RelWithDebInfo" >&2
-    echo "  cmake --build build_lab08 -j" >&2
-    echo "  $0 ./build_lab08/perf_arena" >&2
+    echo "  cmake -S labs/lab08_daemon_perf -B build-lab08 -DCMAKE_BUILD_TYPE=RelWithDebInfo" >&2
+    echo "  cmake --build build-lab08 -j" >&2
+    echo "  $0 ./build-lab08/perf_arena" >&2
     return 1
 }
 
 check_perf_available() {
+    HAS_HW_PMU=0
     if ! command -v perf >/dev/null 2>&1; then
         return 1
     fi
     # 验证当前内核与 perf_event_paranoid 权限下 perf stat 是否真正可用（兼容 WSL2）
-    if perf stat -e task-clock -- true >/dev/null 2>&1; then
-        return 0
+    if ! perf stat -e task-clock -- true >/dev/null 2>&1; then
+        return 1
     fi
-    return 1
+    if perf stat -e cycles -- true >/dev/null 2>&1; then
+        HAS_HW_PMU=1
+    fi
+    return 0
 }
 
 run_baseline_comparison() {
@@ -97,7 +106,13 @@ run_perf_stat_suite() {
     local bin="$1"
     log_header "2. 采集硬件 PMU 计数器 (perf stat)"
 
-    local events="task-clock,context-switches,page-faults,cycles,instructions,cache-references,cache-misses,L1-dcache-loads,L1-dcache-load-misses,branch-misses"
+    local events
+    if [[ ${HAS_HW_PMU} -eq 1 ]]; then
+        events="task-clock,context-switches,page-faults,cycles,instructions,cache-references,cache-misses,L1-dcache-loads,L1-dcache-load-misses,branch-misses"
+    else
+        log_warn "硬件 PMU 事件 (cycles) 在当前环境不可用，已降级为纯软件事件采集。"
+        events="task-clock,context-switches,cpu-migrations,page-faults"
+    fi
 
     log_info ">>> [Cache Locality] Naive (列优先缓存击穿)"
     perf stat -e "${events}" -- "${bin}" --mode=naive --bench=cache 2>&1 | tee "${OUTPUT_DIR}/perf_stat_cache_naive.txt" || true
@@ -118,16 +133,24 @@ run_flamegraph_capture() {
 
     local perf_data="${OUTPUT_DIR}/perf_naive_cache.data"
     local perf_script_out="${OUTPUT_DIR}/perf_naive_cache.script"
+    local perf_err="${OUTPUT_DIR}/perf_record.err"
 
-    if ! perf record -F 99 -g --call-graph dwarf -o "${perf_data}" -- "${bin}" --mode=naive --bench=cache >/dev/null 2>&1; then
-        log_warn "DWARF 采样失败，尝试使用帧指针 (-g --call-graph fp) 采样..."
-        if ! perf record -F 99 -g --call-graph fp -o "${perf_data}" -- "${bin}" --mode=naive --bench=cache >/dev/null 2>&1; then
-            log_warn "perf record 无法在当前内核权限下运行（可检查 /proc/sys/kernel/perf_event_paranoid）。"
+    if ! perf record -F 99 -g --call-graph dwarf -o "${perf_data}" -- "${bin}" --mode=naive --bench=cache >"${OUTPUT_DIR}/perf_record.out" 2>"${perf_err}"; then
+        log_warn "DWARF 采样失败（详见 ${perf_err}），尝试使用帧指针 (-g --call-graph fp) 采样..."
+        if ! perf record -F 99 -g --call-graph fp -o "${perf_data}" -- "${bin}" --mode=naive --bench=cache >"${OUTPUT_DIR}/perf_record.out" 2>>"${perf_err}"; then
+            log_warn "perf record 无法在当前内核权限下运行（详见 ${perf_err}，可检查 /proc/sys/kernel/perf_event_paranoid）。"
             return 0
         fi
     fi
 
-    perf script -i "${perf_data}" > "${perf_script_out}"
+    if ! perf script -i "${perf_data}" > "${perf_script_out}" 2>>"${perf_err}"; then
+        log_warn "perf script 导出失败（详见 ${perf_err}），跳过火焰图生成。"
+        return 0
+    fi
+    if [[ ! -s "${perf_script_out}" ]]; then
+        log_warn "perf.data 未包含有效采样 (0 samples)，跳过火焰图生成。"
+        return 0
+    fi
     log_info "已导出调用栈采样文件: ${perf_script_out}"
 
     local fg_dir="${FLAMEGRAPH_DIR:-}"
@@ -180,6 +203,10 @@ main() {
     local perf_bin
     perf_bin="$(resolve_perf_arena "$@")"
     log_info "目标二进制: ${COLOR_YELLOW}${perf_bin}${COLOR_RESET}"
+    local perf_bin_lower="${perf_bin,,}"
+    if [[ "${perf_bin_lower}" == *debug* ]]; then
+        log_warn "检测到 Debug 构建路径 (${perf_bin})：-O0 会严重扭曲性能基准数据，建议使用 RelWithDebInfo 构建。"
+    fi
 
     mkdir -p "${OUTPUT_DIR}"
     log_info "产物输出目录: ${COLOR_YELLOW}${OUTPUT_DIR}${COLOR_RESET}"
@@ -193,7 +220,7 @@ main() {
         log_warn "当前环境不支持 perf（常见于 WSL2 默认内核未编译对应版本的 linux-tools/perf 或 perf_event_paranoid 受限）。"
         echo "  [WSL2 启用指引]:"
         echo "    1. 原生 Ubuntu: sudo apt install linux-tools-common linux-tools-\$(uname -r)"
-        echo "    2. 权限调优:    sudo sysctl -w kernel.perf_event_paranoid=-1"
+        echo "    2. 权限调优:    sudo sysctl -w kernel.perf_event_paranoid=1  (仅需内核态符号时临时设为 -1，采集后请恢复)"
         echo "    3. WSL2 内核:   可从 microsoft/WSL2-Linux-Kernel 源码目录编译 tools/perf"
         echo "  当前已自动降级为高精度单调时钟基准对比 + strace 系统调用统计。"
     fi

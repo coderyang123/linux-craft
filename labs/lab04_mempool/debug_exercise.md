@@ -97,7 +97,7 @@ int main() {
 ### 编译与观测步骤
 
 ```bash
-gcc -std=c23 -Wall -Wextra -pedantic -O2 /tmp/exp01_demand_paging.c -o /tmp/exp01_demand_paging
+gcc-14 -std=c23 -Wall -Wextra -pedantic -O2 /tmp/exp01_demand_paging.c -o /tmp/exp01_demand_paging
 /tmp/exp01_demand_paging
 ```
 
@@ -165,10 +165,10 @@ int main() {
 `build-lab04/libcraft_mempool.a`）：
 
 ```bash
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc-14
 cmake --build build --target craft_mempool -j
 
-gcc -std=c23 -Wall -Wextra -pedantic -g \
+gcc-14 -std=c23 -Wall -Wextra -pedantic -g \
     -Ilabs/lab04_mempool/include \
     /tmp/exp02_redzone_trap.c \
     build/lib/libcraft_mempool.a \
@@ -198,8 +198,13 @@ gdb -q /tmp/exp02_redzone_trap
 (gdb) x/4gx ptr                   # 查看用户载荷与紧随其后的红区金丝雀
 ```
 
-**拓展演练（Double-Free）**：删除 `buf[20] = '\0';`，改为连续调用两次 `craft_mempool_free(pool, buf);`，观察 `err=2`（
-`CRAFT_MEMPOOL_ERR_DOUBLE_FREE`）的即刻拦截效果。
+**拓展演练（Double-Free 与 UAF 毒药）**：
+
+1. 删除 `buf[20] = '\0';`，改为连续调用两次 `craft_mempool_free(pool, buf);`，观察 `err=2`（`CRAFT_MEMPOOL_ERR_DOUBLE_FREE`
+   ）的即刻拦截效果。
+2. 释放后向 `buf[12]`（注意避开前 `0..7` 字节——那里存放侵入式空闲链表 `next` 指针）写入数据并再次
+   `craft_mempool_alloc(pool, 20)`，观察守卫模式检出 `err=4`（`CRAFT_MEMPOOL_ERR_UAF_POISON_CORRUPTED`
+   ）；此外若注册的非终止回调在红区损坏后直接返回，该受损槽位会被隔离（Quarantine），不再回收入空闲链表或 `munmap`。
 
 ---
 
@@ -260,10 +265,17 @@ static double bench_pair(_Atomic uint64_t *c1, _Atomic uint64_t *c2) {
     pthread_t t1 = {};
     pthread_t t2 = {};
     const uint64_t t0 = now_ns();
-    pthread_create(&t1, nullptr, worker_inc, c1);
-    pthread_create(&t2, nullptr, worker_inc, c2);
-    pthread_join(t1, nullptr);
-    pthread_join(t2, nullptr);
+    if (pthread_create(&t1, nullptr, worker_inc, c1) != 0) {
+        fprintf(stderr, "pthread_create(t1) failed\n");
+        return -1.0;
+    }
+    if (pthread_create(&t2, nullptr, worker_inc, c2) != 0) {
+        fprintf(stderr, "pthread_create(t2) failed\n");
+        (void)pthread_join(t1, nullptr);
+        return -1.0;
+    }
+    (void)pthread_join(t1, nullptr);
+    (void)pthread_join(t2, nullptr);
     const uint64_t elapsed = now_ns() - t0;
     return (double)elapsed / 1'000'000.0;
 }
@@ -274,6 +286,9 @@ int main() {
 
     const double bad_ms = bench_pair(&bad.a, &bad.b);
     const double good_ms = bench_pair(&good.a, &good.b);
+    if (bad_ms < 0.0 || good_ms <= 0.0) {
+        return 1;
+    }
 
     printf("False Sharing (same 64B cache line): %7.2f ms (a=%lu, b=%lu)\n",
            bad_ms,
@@ -291,12 +306,21 @@ int main() {
 ### 编译与观测步骤
 
 ```bash
-gcc -std=c23 -Wall -Wextra -pedantic -O2 -pthread /tmp/exp03_false_sharing.c -o /tmp/exp03_false_sharing
+gcc-14 -std=c23 -Wall -Wextra -pedantic -O2 -pthread /tmp/exp03_false_sharing.c -o /tmp/exp03_false_sharing
 /tmp/exp03_false_sharing
 ```
 
-通常在多核机器上，仅添加 `alignas(64)` 即可获得 **2x ~ 5x** 的纯硬件缓存加速——这就是为什么我们在 `lab04_mempool` 中特意将
-`slab_t` 与 `slab_cache_t` 都按 `alignas(64)` 对齐到独立缓存行！
+通常在多核机器上，仅添加 `alignas(64)` 即可获得 **2x ~ 5x** 的纯硬件缓存加速。注：当前 `lab04_mempool` 为**单线程内存池**
+，其中对 `slab_t` 与 `slab_cache_t` 使用 `alignas(64)` 主要是为了让元数据严格落入单条 64 字节缓存行、避免跨行访问（Cache
+Line Split）；多核伪共享（False Sharing）仅在未来扩展为每尺寸类独立锁或每线程/每核缓存（TLS Cache）时才会出现。
+
+### 清理临时文件
+
+```bash
+rm -f /tmp/exp01_demand_paging.c /tmp/exp01_demand_paging \
+      /tmp/exp02_redzone_trap.c /tmp/exp02_redzone_trap \
+      /tmp/exp03_false_sharing.c /tmp/exp03_false_sharing
+```
 
 ---
 
@@ -312,3 +336,24 @@ gcc -std=c23 -Wall -Wextra -pedantic -O2 -pthread /tmp/exp03_false_sharing.c -o 
 4. **红区金丝雀的局限性**：`craft_mempool` 的红区金丝雀（Redzone Canary）能捕获 **越界写（Buffer Overflow）**，但它能否在写入发生的
    **瞬间**立即中断？它能否捕获 **越界读（Buffer Over-read）**？与 Linux `mprotect(..., PROT_NONE)` 哨兵页（Guard
    Page）相比，两者各有什么性能与覆盖面权衡？
+
+<details>
+<summary>参考提示 / 答案</summary>
+
+1. **`overcommit_memory` 与单次 10 GiB `mmap`**：取决于 `/proc/sys/vm/overcommit_memory`：
+    - **`0`（Linux 默认，Heuristic 启发式检查）**：虽然按需分页不立即分配物理页，但内核会对**单次超大申请**做启发式合理性校验；在
+      8 GiB RAM、无 Swap 的机器上，单次申请 10 GiB 很可能会被内核直接拒绝并返回 `MAP_FAILED`（`ENOMEM`），而分多次小额 `mmap`
+      累计超过 8 GiB 则可能先成功、直到真实写入耗尽物理页时才触发 OOM Killer。
+    - **`1`（Always overcommit）**：直接成功建立 VMA，不检查剩余 RAM。
+    - **`2`（Never overcommit）**：严格受 `CommitLimit`（默认 `Swap + RAM × overcommit_ratio%`）限制，超额立即返回 `ENOMEM`。
+2. **缓存空 Slab 与 `shrink()`**：避免跨 Slab 边界反复申请/释放引发的 **Thrashing 抖动**（频繁 `mmap`/`munmap` +
+   次缺页异常）。在业务流量波谷、定时回收任务或大批量临时对象释放完毕后，应主动调用 `craft_mempool_shrink()` 将 `empty` 链表中的
+   Slab 归还给 OS 以压低 RSS。
+3. **16 字节对齐**：C23 标准要求通用分配器返回地址满足 `alignof(max_align_t)`（x86-64/ARM64 为 16B）；若未按 16B 对齐，SSE/AVX
+   对齐指令（如 `movaps`/`movdqa`）会直接触发 CPU **`#GP`（General Protection Fault）**，被 Linux 投递为 `SIGSEGV` 导致进程崩溃。
+4. **红区金丝雀 vs Guard Page**：红区金丝雀**无法**在越界写发生瞬间中断（只能延迟到 `craft_mempool_free()` 时校验），也
+   **无法**捕获越界读；但它开销极低（仅 8B 魔数 + `free()` 时一次比对），适合紧贴变长对象末尾检测 1 字节越界。
+   `mprotect(..., PROT_NONE)` Guard Page 依赖硬件 MMU 页保护，可**瞬间拦截读写越界**，但粒度粗（至少 4 KiB）、每对象额外消耗
+   VMA/页表且系统调用昂贵，适合大块分配或调试期隔离。
+
+</details>

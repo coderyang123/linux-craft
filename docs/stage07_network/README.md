@@ -1,7 +1,8 @@
 # 阶段七：高性能 Linux 网络编程、epoll 与 Reactor HTTP/1.1 服务器（第 25~28 周）
 
 > **阶段目标**：彻底打通从网卡硬件中断、Linux 内核 TCP/IP 协议栈（`sk_buff`、半/全连接队列、状态机）、`epoll`
-> 红黑树与就绪链表内核源码机制，到工业级 **Edge-Triggered Reactor 模式** 与 **零拷贝 HTTP/1.1 服务器** 的全链路工程能力。
+> 红黑树与就绪链表内核源码机制，到 **Edge-Triggered Reactor 模式**与**零拷贝 HTTP/1.1 服务器**
+> 的全链路工程能力（注：本阶段实验为完整参考实现导读 + 故障演练 + 扩展挑战，并非空框架 TDD 起步工程）。
 
 ---
 
@@ -18,25 +19,26 @@
 
 ## 2. 阶段核心实验项目：[`labs/lab07_reactor_http`](../../labs/lab07_reactor_http/)
 
-本阶段最终交付一座完全基于 **纯 Modern C (C23)** 编写的模块化高并发 `epoll` ET Reactor HTTP/1.1 服务器（排错实战见 [
+本阶段交付一座完全基于 **纯 Modern C (C23)** 编写的模块化 `epoll` ET Reactor HTTP/1.1 服务器（排错实战见 [
 `debug_exercise.md`](../../labs/lab07_reactor_http/debug_exercise.md)）：
 
 ```text
 labs/lab07_reactor_http/
-├── CMakeLists.txt                # 静态库 craft_reactor_http + 服务端 + 单元测试
+├── CMakeLists.txt                # 静态库 craft_reactor_http + 服务端 + 单元测试/端到端测试
 ├── include/
 │   ├── buffer.h                  # 自动紧缩动态字节缓冲区 (craft_buf_t)
-│   ├── event_loop.h              # epoll + timerfd 统一事件循环 (含世代号防 ABA)
-│   ├── http_parser.h             # 流式增量 HTTP/1.1 有限状态机解析器
+│   ├── event_loop.h              # epoll + timerfd 统一事件循环 (含世代号防 ABA 与 _Atomic bool stop_requested)
+│   ├── http_parser.h             # 流式增量 HTTP/1.1 有限状态机解析器（RFC 9112 Host/Connection/405/501 等）
 │   └── http_server.h             # Reactor HTTP/1.1 服务器接口与统计快照
 ├── src/
 │   ├── buffer.c                  # 零拷贝紧凑复用与指数扩容实现
 │   ├── event_loop.c              # epoll_wait 事件派发与 timerfd 周期驱动
-│   ├── http_parser.c             # 抗 TCP 拆包/流水线解析与路径穿越双重防御
-│   ├── http_server.c             # SO_REUSEPORT + EPOLLET + 动态 EPOLLOUT + sendfile
-│   └── main.c                    # CLI 参数解析与 SIGINT/SIGTERM 优雅停机
+│   ├── http_parser.c             # 抗 TCP 拆包/流水线解析、Host/片段/GET体校验与路径穿越防御
+│   ├── http_server.c             # SO_REUSEPORT + EPOLLET + accept_paused + 256KiB 读预算 + 动态 EPOLLOUT + sendfile
+│   └── main.c                    # CLI 参数解析 (-b/--bind) 与 SIGINT/SIGTERM/SIGPIPE 处理（由调用方忽略 SIGPIPE）
 ├── tests/
-│   └── test_http_parser.c        # 逐字节拆包、Keep-Alive 流水线、畸形报文与路径穿越测试
+│   ├── test_http_parser.c        # 逐字节拆包、Keep-Alive 流水线、畸形报文与路径穿越测试 (lab07_http_parser_test)
+│   └── test_http_server.c        # 端到端 HTTP/1.0/1.1、sendfile+SHUT_WR、截断关闭与超时清理 (lab07_http_server_test)
 └── debug_exercise.md             # SIGPIPE 闪退 / EPOLLET 卡死 / CLOSE_WAIT 泄漏排错实验
 ```
 
@@ -52,11 +54,11 @@ labs/lab07_reactor_http/
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build --target reactor_http_server test_http_parser -j
 
-# 2. 运行 HTTP 解析器与缓冲区单元测试
-ctest --test-dir build -R lab07_http_parser_test --output-on-failure -V
+# 2. 运行 HTTP 解析器单元测试与服务端端到端集成测试
+ctest --test-dir build -R "lab07_http_(parser|server)_test" --output-on-failure -V
 
-# 3. 启动 Reactor HTTP/1.1 服务器
-./build/bin/reactor_http_server --port 8080 --root ./docs/stage07_network --timeout 30
+# 3. 启动 Reactor HTTP/1.1 服务器（支持 -b/--bind <ipv4>，默认 0.0.0.0）
+./build/bin/reactor_http_server --bind 127.0.0.1 --port 8080 --root ./docs/stage07_network --timeout 30
 
 # 4. 接口冒烟测试
 curl -i http://127.0.0.1:8080/health
@@ -73,11 +75,11 @@ curl -i http://127.0.0.1:8080/stats
 
 ## 4. 前置知识衔接与后续演进
 
-- **承上（阶段三~六）**：综合运用文件描述符表、`O_NONBLOCK`/`SOCK_CLOEXEC`、信号安全处理（`sigaction`、`SIGPIPE` 忽略）、单调时钟（
-  `CLOCK_MONOTONIC`）与动态内存管理。
-- **启下（阶段八~九）**：本阶段的单线程 `epoll` ET Reactor + `timerfd` + 动态缓冲区设计范式将直接延续到阶段九终极项目 **
-  `craft-kv`（分布式高性能内存 KV 数据库）** 的网络通信层，将 HTTP/1.1 解析器替换为流式 **RESP2** 协议解析器（`kv_resp.c`
-  ）即可承载高并发吞吐。
+- **承上（阶段三~六）**：综合运用文件描述符表、`O_NONBLOCK`/`SOCK_CLOEXEC`、信号安全处理（`sigaction`、由调用方忽略 `SIGPIPE`
+  ）、单调时钟（`CLOCK_MONOTONIC`）与动态内存管理。
+- **启下（阶段八~九）**：本阶段的单线程 `epoll` ET Reactor + `timerfd` + 动态缓冲区设计范式将直接延续到阶段九项目 **
+  `craft-kv`（单节点单线程 RESP2 内存 KV 数据库，含 WAL 持久化与简化主从异步复制）**的网络通信层，将 HTTP/1.1 解析器替换为流式
+  **RESP2** 协议解析器（`kv_resp.c`）即可承载高并发吞吐。
 
 ---
 

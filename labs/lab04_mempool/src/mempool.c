@@ -4,6 +4,7 @@
 
 #include "mempool.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,6 +124,7 @@ static_assert(sizeof(slab_t) % alignof(max_align_t) == 0);
 static_assert(alignof(slab_cache_t) == CRAFT_MEMPOOL_CACHE_LINE);
 static_assert(sizeof(large_block_t) % alignof(max_align_t) == 0);
 static_assert(GUARD_REDZONE_STRIDE >= sizeof(uint64_t));
+static_assert(alignof(max_align_t) <= GUARD_REDZONE_STRIDE);
 static_assert(GUARD_REDZONE_STRIDE % alignof(max_align_t) == 0);
 static_assert((CRAFT_MEMPOOL_SLAB_SIZE & (CRAFT_MEMPOOL_SLAB_SIZE - 1)) == 0);
 static_assert((CRAFT_MEMPOOL_CACHE_LINE & (CRAFT_MEMPOOL_CACHE_LINE - 1)) == 0);
@@ -301,6 +303,15 @@ static slab_t* slab_create(craft_mempool_t* pool, size_t class_idx)
     auto slab = (slab_t*)raw;
     const size_t usable_bytes = pool->slab_size - sizeof(slab_t);
     const size_t capacity = usable_bytes / cache->slot_stride;
+    if (capacity == 0)
+    {
+        if (munmap(raw, pool->slab_size) != 0)
+        {
+            fprintf(stderr, "[craft_mempool ERROR] munmap(%p, %zu) failed: %s\n",
+                    (void*)raw, pool->slab_size, strerror(errno));
+        }
+        return nullptr;
+    }
 
     slab->prev = nullptr;
     slab->next = nullptr;
@@ -328,6 +339,11 @@ static slab_t* slab_create(craft_mempool_t* pool, size_t class_idx)
         hdr->kind = SLOT_KIND_SLAB;
 
         auto user_addr = slot_addr + sizeof(slot_header_t);
+        if (pool->enable_guard && cache->class_size > sizeof(free_node_t))
+        {
+            memset(user_addr + sizeof(free_node_t), FREE_POISON_BYTE,
+                   cache->class_size - sizeof(free_node_t));
+        }
         auto node = (free_node_t*)user_addr;
         node->next = slab->free_list;
         slab->free_list = node;
@@ -367,6 +383,10 @@ static void* alloc_from_slab(craft_mempool_t* pool, size_t size)
     }
 
     auto node = slab->free_list;
+    if (node == nullptr)
+    {
+        return nullptr;
+    }
     slab->free_list = node->next;
     slab->in_use++;
 
@@ -388,6 +408,29 @@ static void* alloc_from_slab(craft_mempool_t* pool, size_t size)
     }
 
     auto user_ptr = (void*)node;
+    if (pool->enable_guard && cache->class_size > sizeof(free_node_t))
+    {
+        auto const payload = (const uint8_t*)user_ptr;
+        for (size_t i = sizeof(free_node_t); i < cache->class_size; i++)
+        {
+            if (payload[i] != FREE_POISON_BYTE)
+            {
+                char msg[128] = {};
+                snprintf(
+                    msg,
+                    sizeof(msg),
+                    "use-after-free write detected at offset %zu: "
+                    "expected=0x%02x observed=0x%02x",
+                    i,
+                    (unsigned)FREE_POISON_BYTE,
+                    (unsigned)payload[i]);
+                report_violation(pool, CRAFT_MEMPOOL_ERR_UAF_POISON_CORRUPTED,
+                                 user_ptr, msg);
+                break;
+            }
+        }
+    }
+
     auto hdr = (slot_header_t*)((uint8_t*)user_ptr - sizeof(slot_header_t));
     hdr->req_size = (uint16_t)size;
     hdr->state = SLOT_IN_USE;
@@ -500,7 +543,11 @@ static void unmap_slab_list(slab_t* head)
     {
         slab_t* next = cur->next;
         const size_t len = cur->mapped_size;
-        (void)munmap(cur, len);
+        if (munmap(cur, len) != 0)
+        {
+            fprintf(stderr, "[craft_mempool ERROR] munmap(%p, %zu) failed: %s\n",
+                    (void*)cur, len, strerror(errno));
+        }
         cur = next;
     }
 }
@@ -525,12 +572,20 @@ void craft_mempool_destroy(craft_mempool_t* pool)
     {
         large_block_t* next = blk->next;
         const size_t len = blk->mapped_size;
-        (void)munmap(blk, len);
+        if (munmap(blk, len) != 0)
+        {
+            fprintf(stderr, "[craft_mempool ERROR] munmap(%p, %zu) failed: %s\n",
+                    (void*)blk, len, strerror(errno));
+        }
         blk = next;
     }
 
     const size_t pool_len = pool->pool_mapped_size;
-    (void)munmap(pool, pool_len);
+    if (munmap(pool, pool_len) != 0)
+    {
+        fprintf(stderr, "[craft_mempool ERROR] munmap(%p, %zu) failed: %s\n",
+                (void*)pool, pool_len, strerror(errno));
+    }
 }
 
 void* craft_mempool_alloc(craft_mempool_t* pool, size_t size)
@@ -606,7 +661,18 @@ void craft_mempool_free(craft_mempool_t* pool, void* ptr)
             return;
         }
 
+        auto cache = &pool->caches[slab->class_idx];
         const size_t req_size = hdr->req_size;
+        if (req_size > cache->class_size)
+        {
+            report_violation(
+                pool,
+                CRAFT_MEMPOOL_ERR_INVALID_MAGIC,
+                ptr,
+                "corrupted requested size exceeds slab class size");
+            return;
+        }
+
         if (pool->enable_guard)
         {
             uint64_t observed = 0;
@@ -621,10 +687,11 @@ void craft_mempool_free(craft_mempool_t* pool, void* ptr)
                     CRAFT_MEMPOOL_REDZONE_CANARY,
                     observed);
                 report_violation(pool, CRAFT_MEMPOOL_ERR_REDZONE_CORRUPTED, ptr, msg);
+                // Quarantine the corrupted slot if the handler returns instead of aborting.
+                return;
             }
         }
 
-        auto cache = &pool->caches[slab->class_idx];
         const bool was_full = (slab->in_use == slab->capacity);
 
         hdr->state = SLOT_FREE;
@@ -691,18 +758,28 @@ void craft_mempool_free(craft_mempool_t* pool, void* ptr)
                     CRAFT_MEMPOOL_REDZONE_CANARY,
                     observed);
                 report_violation(pool, CRAFT_MEMPOOL_ERR_REDZONE_CORRUPTED, ptr, msg);
+                // Quarantine the corrupted large block if the handler returns.
+                return;
             }
         }
 
         hdr->state = SLOT_FREE;
         large_list_remove(&pool->large_list, blk);
 
+        if (munmap(blk, mapped_size) != 0)
+        {
+            const int saved_errno = errno;
+            large_list_push(&pool->large_list, blk);
+            hdr->state = SLOT_IN_USE;
+            fprintf(stderr, "[craft_mempool ERROR] munmap(%p, %zu) failed: %s\n",
+                    (void*)blk, mapped_size, strerror(saved_errno));
+            return;
+        }
+
         pool->stats.active_allocs--;
         pool->stats.large_allocs--;
         pool->stats.bytes_in_use -= req_size;
         pool->stats.total_bytes_mapped -= mapped_size;
-
-        (void)munmap(blk, mapped_size);
         return;
     }
 
@@ -726,17 +803,26 @@ size_t craft_mempool_shrink(craft_mempool_t* pool)
         auto cache = &pool->caches[i];
         slab_t* cur = cache->empty;
         cache->empty = nullptr;
+        slab_t* failed_list = nullptr;
         while (cur != nullptr)
         {
             slab_t* next = cur->next;
             const size_t len = cur->mapped_size;
-            (void)munmap(cur, len);
+            if (munmap(cur, len) != 0)
+            {
+                fprintf(stderr, "[craft_mempool ERROR] shrink munmap(%p, %zu) failed: %s\n",
+                        (void*)cur, len, strerror(errno));
+                slab_list_push(&failed_list, cur);
+                cur = next;
+                continue;
+            }
             bytes_reclaimed += len;
             cache->slab_count--;
             pool->stats.total_slabs--;
             pool->stats.total_bytes_mapped -= len;
             cur = next;
         }
+        cache->empty = failed_list;
     }
 
     return bytes_reclaimed;

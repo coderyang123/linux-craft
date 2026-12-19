@@ -39,6 +39,8 @@ void kv_wal_close(kv_wal_t* wal);
 [[nodiscard]] enum KvStatus kv_wal_replay(kv_wal_t * wal, kv_dict_t * dict);
 [[nodiscard]] enum KvStatus kv_wal_sync(kv_wal_t* wal);
 void kv_wal_maybe_sync(kv_wal_t* wal);
+// Performs synchronous atomic WAL compaction (write temp file, fsync, rename, fsync dir).
+// Briefly pauses the single-threaded event loop while rewriting live entries.
 [[nodiscard]] enum KvStatus kv_wal_compact(kv_wal_t* wal, const kv_dict_t* dict);
 
 #endif // CRAFT_KV_WAL_H

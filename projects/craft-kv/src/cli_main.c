@@ -21,6 +21,8 @@
 constexpr size_t KV_CLI_LINE_CAP = 8'192U;
 constexpr size_t KV_CLI_READ_CHUNK = 8'192U;
 constexpr size_t KV_CLI_BENCH_KEYSPACE = 10'000U;
+constexpr size_t KV_CLI_MAX_RX_BUF = 67'108'864U;
+constexpr size_t KV_CLI_MAX_HEADER_LINE = 64U;
 
 static void print_usage(const char* prog)
 {
@@ -43,14 +45,68 @@ static void print_usage(const char* prog)
     {
         return false;
     }
-    errno = 0;
-    char* end = nullptr;
-    auto v = strtoull(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0' || v == 0ULL)
+    uint64_t acc = 0U;
+    for (size_t i = 0; s[i] != '\0'; ++i)
+    {
+        if (s[i] < '0' || s[i] > '9')
+        {
+            return false;
+        }
+        auto d = (uint64_t)(s[i] - '0');
+        if (acc > (UINT64_MAX - d) / 10U)
+        {
+            return false;
+        }
+        acc = acc * 10U + d;
+    }
+    if (acc == 0U)
     {
         return false;
     }
-    *out = (uint64_t)v;
+    *out = acc;
+    return true;
+}
+
+[[nodiscard]] static bool parse_i64_cli(const char* s, size_t len, int64_t* out)
+{
+    if (s == nullptr || len == 0U || out == nullptr)
+    {
+        return false;
+    }
+    size_t i = 0U;
+    bool neg = false;
+    if (s[0] == '-')
+    {
+        neg = true;
+        i = 1U;
+    }
+    if (i >= len)
+    {
+        return false;
+    }
+    uint64_t acc = 0U;
+    uint64_t limit = neg ? ((uint64_t)INT64_MAX + 1U) : (uint64_t)INT64_MAX;
+    for (; i < len; ++i)
+    {
+        if (s[i] < '0' || s[i] > '9')
+        {
+            return false;
+        }
+        auto d = (uint64_t)(s[i] - '0');
+        if (acc > (limit - d) / 10U)
+        {
+            return false;
+        }
+        acc = acc * 10U + d;
+    }
+    if (neg)
+    {
+        *out = (acc == (uint64_t)INT64_MAX + 1U) ? INT64_MIN : -(int64_t)acc;
+    }
+    else
+    {
+        *out = (int64_t)acc;
+    }
     return true;
 }
 
@@ -113,21 +169,177 @@ static void print_usage(const char* prog)
     return true;
 }
 
-[[nodiscard]] static bool cli_read_reply(int fd, kv_buf_t* rx_buf, kv_buf_t* pretty_out)
+enum CliScanStatus : uint8_t
 {
+    CLI_SCAN_INCOMPLETE = 0,
+    CLI_SCAN_READY,
+    CLI_SCAN_ERROR,
+};
+
+typedef struct cli_rx_scanner
+{
+    size_t scan_pos;
+    size_t expect_elems;
+    size_t bulk_need;
+} cli_rx_scanner_t;
+
+// Scans newly arrived bytes once (O(N) total) to detect complete RESP2 frame boundaries
+// without re-parsing large partial payloads on every read().
+[[nodiscard]] static enum CliScanStatus cli_scan_frame(
+    const char* data,
+    size_t len,
+    cli_rx_scanner_t* st
+)
+{
+    while (st->scan_pos < len && st->expect_elems > 0U)
+    {
+        if (st->bulk_need > 0U)
+        {
+            auto avail = len - st->scan_pos;
+            auto skip = avail < st->bulk_need ? avail : st->bulk_need;
+            st->scan_pos += skip;
+            st->bulk_need -= skip;
+            if (st->bulk_need == 0U)
+            {
+                st->expect_elems--;
+            }
+            continue;
+        }
+
+        auto lead = data[st->scan_pos];
+        size_t max_line = 0U;
+        switch (lead)
+        {
+        case '+':
+        case '-':
+            max_line = KV_MAX_INLINE_LEN;
+            break;
+        case ':':
+        case '$':
+        case '*':
+            max_line = KV_CLI_MAX_HEADER_LINE;
+            break;
+        default:
+            return CLI_SCAN_ERROR;
+        }
+
+        auto avail = len - st->scan_pos;
+        const char* nl = memchr(data + st->scan_pos + 1U, '\n', avail > 0U ? avail - 1U : 0U);
+        if (nl == nullptr)
+        {
+            return avail > max_line ? CLI_SCAN_ERROR : CLI_SCAN_INCOMPLETE;
+        }
+        auto nl_pos = (size_t)(nl - data);
+        if (nl_pos == st->scan_pos || data[nl_pos - 1U] != '\r')
+        {
+            return CLI_SCAN_ERROR;
+        }
+        auto payload_start = st->scan_pos + 1U;
+        auto payload_len = (nl_pos - 1U) - payload_start;
+        if (payload_len > max_line)
+        {
+            return CLI_SCAN_ERROR;
+        }
+        st->scan_pos = nl_pos + 1U;
+
+        if (lead == '+' || lead == '-')
+        {
+            st->expect_elems--;
+        }
+        else if (lead == ':')
+        {
+            int64_t ival = 0;
+            if (!parse_i64_cli(data + payload_start, payload_len, &ival))
+            {
+                return CLI_SCAN_ERROR;
+            }
+            st->expect_elems--;
+        }
+        else if (lead == '$')
+        {
+            int64_t blen = 0;
+            if (!parse_i64_cli(data + payload_start, payload_len, &blen) || blen < -1
+                || (blen >= 0 && (size_t)blen > KV_MAX_VAL_LEN))
+            {
+                return CLI_SCAN_ERROR;
+            }
+            if (blen == -1)
+            {
+                st->expect_elems--;
+            }
+            else
+            {
+                st->bulk_need = (size_t)blen + 2U;
+            }
+        }
+        else
+        {
+            int64_t count = 0;
+            if (!parse_i64_cli(data + payload_start, payload_len, &count) || count < -1)
+            {
+                return CLI_SCAN_ERROR;
+            }
+            if (count <= 0)
+            {
+                st->expect_elems--;
+            }
+            else
+            {
+                auto add = (size_t)count;
+                if (add > SIZE_MAX - (st->expect_elems - 1U))
+                {
+                    return CLI_SCAN_ERROR;
+                }
+                st->expect_elems = (st->expect_elems - 1U) + add;
+            }
+        }
+    }
+
+    return st->expect_elems == 0U ? CLI_SCAN_READY : CLI_SCAN_INCOMPLETE;
+}
+
+[[nodiscard]] static bool cli_read_reply(
+    int fd,
+    kv_buf_t* rx_buf,
+    kv_buf_t* pretty_out,
+    bool* out_is_err
+)
+{
+    if (out_is_err != nullptr)
+    {
+        *out_is_err = false;
+    }
+    cli_rx_scanner_t scanner = {
+        .scan_pos = 0U,
+        .expect_elems = 1U,
+        .bulk_need = 0U,
+    };
     char tmp[KV_CLI_READ_CHUNK] = {};
     for (;;)
     {
-        if (rx_buf->len > 0U)
+        auto cur_len = kv_buf_len(rx_buf);
+        if (cur_len > 0U)
         {
-            size_t consumed = 0U;
-            auto st = kv_resp_format_reply(rx_buf->data, rx_buf->len, pretty_out, &consumed);
-            if (st == KV_RESP_OK)
+            auto data = kv_buf_data(rx_buf);
+            auto scan_st = cli_scan_frame(data, cur_len, &scanner);
+            if (scan_st == CLI_SCAN_READY)
             {
-                kv_buf_consume(rx_buf, consumed);
-                return true;
+                size_t consumed = 0U;
+                bool is_err = (data[0] == '-');
+                auto st = kv_resp_format_reply(data, cur_len, pretty_out, &consumed);
+                if (st == KV_RESP_OK)
+                {
+                    if (out_is_err != nullptr)
+                    {
+                        *out_is_err = is_err;
+                    }
+                    kv_buf_consume(rx_buf, consumed);
+                    return true;
+                }
+                fprintf(stderr, "Error: malformed RESP2 response from server\n");
+                return false;
             }
-            if (st == KV_RESP_ERROR)
+            if (scan_st == CLI_SCAN_ERROR)
             {
                 fprintf(stderr, "Error: malformed RESP2 response from server\n");
                 return false;
@@ -149,11 +361,35 @@ static void print_usage(const char* prog)
             fprintf(stderr, "Error: server closed connection\n");
             return false;
         }
+        if (cur_len > KV_CLI_MAX_RX_BUF || (size_t)n > KV_CLI_MAX_RX_BUF - cur_len)
+        {
+            fprintf(stderr, "Error: response exceeds 64 MiB limit\n");
+            return false;
+        }
         if (kv_buf_append(rx_buf, tmp, (size_t)n) != KV_OK)
         {
             return false;
         }
     }
+}
+
+static void print_reply_escaped(const kv_buf_t* pretty)
+{
+    auto data = (const unsigned char*)kv_buf_data(pretty);
+    auto len = kv_buf_len(pretty);
+    for (size_t i = 0; i < len; ++i)
+    {
+        auto ch = data[i];
+        if (ch == '\n' || ch == '\r' || ch == '\t' || (ch >= 0x20U && ch != 0x7FU))
+        {
+            (void)putchar((int)ch);
+        }
+        else
+        {
+            (void)printf("\\x%02x", (unsigned)ch);
+        }
+    }
+    (void)putchar('\n');
 }
 
 [[nodiscard]] static bool slice_eq_ci_cli(kv_slice_t s, const char* lit)
@@ -194,6 +430,9 @@ static void print_usage(const char* prog)
         pipeline
     );
 
+    uint64_t set_errors = 0U;
+    uint64_t get_errors = 0U;
+
     // Phase 1: SET benchmark
     auto set_start = kv_monotonic_ms();
     for (uint64_t i = 0; i < total_ops;)
@@ -230,7 +469,7 @@ static void print_usage(const char* prog)
             }
             batch++;
         }
-        if (!cli_write_all(fd, tx.data, tx.len))
+        if (!cli_write_all(fd, kv_buf_data(&tx), kv_buf_len(&tx)))
         {
             fprintf(stderr, "Error: write failed during SET benchmark\n");
             kv_buf_free(&tx);
@@ -240,12 +479,22 @@ static void print_usage(const char* prog)
         }
         for (size_t b = 0; b < batch; ++b)
         {
-            if (!cli_read_reply(fd, &rx, &pretty))
+            bool is_err = false;
+            if (!cli_read_reply(fd, &rx, &pretty, &is_err))
             {
                 kv_buf_free(&tx);
                 kv_buf_free(&rx);
                 kv_buf_free(&pretty);
                 return EXIT_FAILURE;
+            }
+            if (is_err)
+            {
+                if (set_errors == 0U)
+                {
+                    fprintf(stderr, "Error: server replied during SET: ");
+                    fprintf(stderr, "%.*s\n", (int)kv_buf_len(&pretty), kv_buf_data(&pretty));
+                }
+                set_errors++;
             }
         }
         i += batch;
@@ -258,11 +507,13 @@ static void print_usage(const char* prog)
     auto set_ops_sec = ((double)total_ops * 1'000.0) / (double)set_elapsed_ms;
     auto set_avg_us = ((double)set_elapsed_ms * 1'000.0) / (double)total_ops;
     printf(
-        "  SET: %" PRIu64 " ops in %" PRId64 " ms | %.1f ops/sec | avg %.2f us/op\n",
+        "  SET: %" PRIu64 " ops in %" PRId64 " ms | %.1f ops/sec | avg %.2f us/op | errors=%"
+        PRIu64 "\n",
         total_ops,
         set_elapsed_ms,
         set_ops_sec,
-        set_avg_us
+        set_avg_us,
+        set_errors
     );
 
     // Phase 2: GET benchmark
@@ -300,7 +551,7 @@ static void print_usage(const char* prog)
             }
             batch++;
         }
-        if (!cli_write_all(fd, tx.data, tx.len))
+        if (!cli_write_all(fd, kv_buf_data(&tx), kv_buf_len(&tx)))
         {
             fprintf(stderr, "Error: write failed during GET benchmark\n");
             kv_buf_free(&tx);
@@ -310,12 +561,22 @@ static void print_usage(const char* prog)
         }
         for (size_t b = 0; b < batch; ++b)
         {
-            if (!cli_read_reply(fd, &rx, &pretty))
+            bool is_err = false;
+            if (!cli_read_reply(fd, &rx, &pretty, &is_err))
             {
                 kv_buf_free(&tx);
                 kv_buf_free(&rx);
                 kv_buf_free(&pretty);
                 return EXIT_FAILURE;
+            }
+            if (is_err)
+            {
+                if (get_errors == 0U)
+                {
+                    fprintf(stderr, "Error: server replied during GET: ");
+                    fprintf(stderr, "%.*s\n", (int)kv_buf_len(&pretty), kv_buf_data(&pretty));
+                }
+                get_errors++;
             }
         }
         i += batch;
@@ -328,23 +589,26 @@ static void print_usage(const char* prog)
     auto get_ops_sec = ((double)total_ops * 1'000.0) / (double)get_elapsed_ms;
     auto get_avg_us = ((double)get_elapsed_ms * 1'000.0) / (double)total_ops;
     printf(
-        "  GET: %" PRIu64 " ops in %" PRId64 " ms | %.1f ops/sec | avg %.2f us/op\n",
+        "  GET: %" PRIu64 " ops in %" PRId64 " ms | %.1f ops/sec | avg %.2f us/op | errors=%"
+        PRIu64 "\n",
         total_ops,
         get_elapsed_ms,
         get_ops_sec,
-        get_avg_us
+        get_avg_us,
+        get_errors
     );
 
     kv_buf_free(&tx);
     kv_buf_free(&rx);
     kv_buf_free(&pretty);
-    return EXIT_SUCCESS;
+    return (set_errors == 0U && get_errors == 0U) ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
 int main(int argc, char** argv)
 {
     struct sigaction sa_ign = {};
     sa_ign.sa_handler = SIG_IGN;
+    (void)sigemptyset(&sa_ign.sa_mask);
     (void)sigaction(SIGPIPE, &sa_ign, nullptr);
 
     const char* host = "127.0.0.1";
@@ -361,13 +625,23 @@ int main(int argc, char** argv)
             print_usage(argv[0]);
             return EXIT_SUCCESS;
         }
-        if (strcmp(arg, "--host") == 0 && i + 1 < argc)
+        if (strcmp(arg, "--host") == 0)
         {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "Error: missing value for --host\n");
+                return EXIT_FAILURE;
+            }
             host = argv[++i];
             continue;
         }
-        if (strcmp(arg, "--port") == 0 && i + 1 < argc)
+        if (strcmp(arg, "--port") == 0)
         {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "Error: missing value for --port\n");
+                return EXIT_FAILURE;
+            }
             uint64_t p = 0U;
             if (!parse_u64_positive(argv[++i], &p) || p > 65'535U)
             {
@@ -377,8 +651,13 @@ int main(int argc, char** argv)
             port = (uint16_t)p;
             continue;
         }
-        if (strcmp(arg, "--bench") == 0 && i + 1 < argc)
+        if (strcmp(arg, "--bench") == 0)
         {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "Error: missing value for --bench\n");
+                return EXIT_FAILURE;
+            }
             if (!parse_u64_positive(argv[++i], &bench_ops))
             {
                 fprintf(stderr, "Error: invalid --bench count\n");
@@ -386,8 +665,13 @@ int main(int argc, char** argv)
             }
             continue;
         }
-        if (strcmp(arg, "--pipeline") == 0 && i + 1 < argc)
+        if (strcmp(arg, "--pipeline") == 0)
         {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "Error: missing value for --pipeline\n");
+                return EXIT_FAILURE;
+            }
             uint64_t p = 0U;
             if (!parse_u64_positive(argv[++i], &p) || p > 4'096U)
             {
@@ -440,14 +724,14 @@ int main(int argc, char** argv)
 
         int exit_code = EXIT_SUCCESS;
         if (kv_resp_encode_argv(&tx, slices, count) != KV_OK
-            || !cli_write_all(fd, tx.data, tx.len)
-            || !cli_read_reply(fd, &rx, &pretty))
+            || !cli_write_all(fd, kv_buf_data(&tx), kv_buf_len(&tx))
+            || !cli_read_reply(fd, &rx, &pretty, nullptr))
         {
             exit_code = EXIT_FAILURE;
         }
         else
         {
-            printf("%.*s\n", (int)pretty.len, pretty.data != nullptr ? pretty.data : "");
+            print_reply_escaped(&pretty);
         }
 
         free(slices);
@@ -483,6 +767,10 @@ int main(int argc, char** argv)
         {
             if (len + 1U >= sizeof(line))
             {
+                int ch = 0;
+                while ((ch = fgetc(stdin)) != EOF && ch != '\n')
+                {
+                }
                 fprintf(stderr, "Error: input line too long\n");
                 continue;
             }
@@ -511,16 +799,16 @@ int main(int argc, char** argv)
             fprintf(stderr, "Error: failed to encode RESP2 command\n");
             break;
         }
-        if (!cli_write_all(fd, tx.data, tx.len))
+        if (!cli_write_all(fd, kv_buf_data(&tx), kv_buf_len(&tx)))
         {
             fprintf(stderr, "Error: failed to send command to server\n");
             break;
         }
-        if (!cli_read_reply(fd, &rx, &pretty))
+        if (!cli_read_reply(fd, &rx, &pretty, nullptr))
         {
             break;
         }
-        printf("%.*s\n", (int)pretty.len, pretty.data != nullptr ? pretty.data : "");
+        print_reply_escaped(&pretty);
 
         if (slice_eq_ci_cli(parsed.argv[0], "QUIT"))
         {

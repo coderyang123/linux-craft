@@ -27,6 +27,7 @@ typedef struct kv_dict
     kv_htable_t ht[2];
     int64_t rehash_idx;
     uint64_t hash_seed;
+    uint64_t hash_seed_k1;
     uint64_t expired_keys;
     uint64_t rng_state;
 } kv_dict_t;

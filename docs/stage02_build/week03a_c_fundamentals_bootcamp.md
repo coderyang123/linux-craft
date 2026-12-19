@@ -1,11 +1,12 @@
 # 阶段二（第三周·上）：C 语言底层心智补基——内存、指针、生命周期与多文件模型
 
-> **为什么要先补这一课？**
+> **为什么要先补这一课？（建议作为进入 Modern C23 前的独立预备周）**
 > 很多同学在学校或入门课里学过 C 的基本语法（变量、`if/for`、函数、简单指针），但一写 Linux 工程代码就会卡壳：为什么传个指针进去
 > `malloc` 外面还是空的？为什么数组传进函数 `sizeof` 就不对了？为什么头文件的变量一被两个 `.c` 包含就报
 > `multiple definition`？
 > 本节不重复讲 `if/else` 和 `for` 循环，而是专门补齐 **C 语言真正对应机器底层的 8 块核心拼图**。每一节都配了
-> **仓库里已经准备好的可运行实验**，请边敲、边看输出、边故意改错。
+> **仓库里已经准备好的可运行实验**，请边敲、边看输出、边故意改错。（注：Ubuntu 24.04 默认 `gcc` 为 13.3，不支持完整 `-std=c23` 和
+> `<stdckdint.h>`，以下全部命令显式使用 `gcc-14`。）
 
 ---
 
@@ -28,7 +29,7 @@
 > 源码位于 [01_bytes_and_pointers.c](../../labs/lab02_craft_utils/exercises/w03a_c_bootcamp/01_bytes_and_pointers.c)
 > ，在仓库根目录编译并运行：
 > ```bash
-> gcc -std=c23 -Wall -Wextra -pedantic -g \
+> gcc-14 -std=c23 -Wall -Wextra -pedantic -g \
 >     labs/lab02_craft_utils/exercises/w03a_c_bootcamp/01_bytes_and_pointers.c \
 >     -o /tmp/w03a_01 && /tmp/w03a_01
 > ```
@@ -53,8 +54,8 @@ p_u8      = 0x7ffc1d5a447c, p_u8  + 1 = 0x7ffc1d5a447d (差值 = 1 字节, sizeo
 1. **小端序（Little-Endian）**：在 x86-64 / ARM64 Linux 上，整数 `0x12345678` 的 **最低有效字节 `0x78` 存在最低地址（`+0`）**
    ，最高有效字节 `0x12` 存在最高地址（`+3`）。以后写网络协议（大端序）或看 GDB 内存 dump 时，这就是你不会看反字节序的底气。
 2. **为什么绝不能对 `void *` 做 `p + 1`**：`void` 是“不完整类型”，没有确定的 `sizeof(void)`，所以 ISO C 标准禁止对 `void *`
-   做指针算术（开启 `-pedantic` 直接报错）。在写泛型内存容器（比如 `lab02` 的 `craft_vec_t`）时，凡是要按字节跳偏移，必须用 **
-   `uint8_t *`**（因为 `sizeof(uint8_t) == 1`，`bytes + index * elem_size` 精确按字节移动）。
+   做指针算术（开启 `-pedantic` 直接报错）。在写泛型内存容器（比如 `lab02` 的 `craft_vec_t`）时，凡是要按字节跳偏移，必须用
+   **`uint8_t *`**（因为 `sizeof(uint8_t) == 1`，`bytes + index * elem_size` 精确按字节移动）。
 
 ### 1.2 `const` 到底锁住了谁？——记住“从右往左读声明”
 
@@ -67,7 +68,7 @@ p_u8      = 0x7ffc1d5a447c, p_u8  + 1 = 0x7ffc1d5a447d (差值 = 1 字节, sizeo
 | `char *const p`       | `p` 是一个 `const` 指针，指向 `char`       |           可以            |           不能           | 固定绑定某块缓冲区的句柄指针                         |
 | `const char *const p` | `p` 是一个 `const` 指针，指向 `const char` |           不能            |           不能           | 全局只读字符串常量指针                               |
 
-**动手验证**：打开 `01_bytes_and_pointers.c`，把第 38 行 `/* *ptr_to_const = 'Z'; */` 或第 42 行 `/* const_ptr = &b; */`
+**动手验证**：打开 `01_bytes_and_pointers.c`，把第 40 行 `/* *ptr_to_const = 'Z'; */` 或第 44 行 `/* const_ptr = &b; */`
 的注释去掉再编译，亲眼看 GCC 报 `assignment of read-only location` / `assignment of read-only variable`，然后再还原。
 
 ---
@@ -79,7 +80,7 @@ p_u8      = 0x7ffc1d5a447c, p_u8  + 1 = 0x7ffc1d5a447d (差值 = 1 字节, sizeo
 > **C 语言里永远只有“值传递（Pass-by-Value）”。函数拿到的永远是实参的一份拷贝。**
 
 - 想在函数里修改调用方的 `int x`，调用方必须把 `x` 的地址（`&x`，类型 `int *`）传进去，函数通过 `*px = ...` 改写原内存。
-- 同理： **想在函数里修改调用方手里的一个指针变量 `char *buf` 本身（比如让 `buf` 指向新 `malloc`/`realloc` 出来的地址），调用方必须把
+- 同理：**想在函数里修改调用方手里的一个指针变量 `char *buf` 本身（比如让 `buf` 指向新 `malloc`/`realloc` 出来的地址），调用方必须把
   `buf` 的地址（`&buf`，类型 `char **`）传进去！**
 
 ```text
@@ -109,11 +110,14 @@ p_u8      = 0x7ffc1d5a447c, p_u8  + 1 = 0x7ffc1d5a447d (差值 = 1 字节, sizeo
 
 - 在绝大多数表达式里（包括 **作为函数实参传递**时），数组名 `nums` 会自动退化为指向首元素的指针 `&nums[0]`（类型 `int *`），
   **数组长度信息就此彻底丢失**！
-- **唯二的常见例外（不退化）**：
+- **常见不退化的例外情况（Array Decay Exceptions）**：
     1. `sizeof(nums)` —— 得到整个数组的字节数 `20`。
     2. `&nums` —— 得到的是“指向整个长度为 5 的数组的指针”，类型是 `int (*)[5]`，所以 `&nums + 1` 会一口气跳过 **20 字节**
        ，而不是 4 字节！
-- 因此，函数参数写成 `int sum(int arr[])` 只是语法糖，编译器直接把它当成 `int sum(int *arr)`。 **所以 C 函数只要接收数组，几乎必须成对传
+    3. `alignof(nums)` —— 取整个数组的元素对齐要求。
+    4. C23 `typeof(nums)`（及 `typeof_unqual(nums)`）—— 保留完整的数组类型 `int[5]`（不会退化为 `int *`）。
+       （此外，字符串字面量用于初始化字符数组如 `char s[] = "hi";` 也不发生退化。）
+- 因此，函数参数写成 `int sum(int arr[])` 只是语法糖，编译器直接把它当成 `int sum(int *arr)`。**所以 C 函数只要接收数组，几乎必须成对传
   `(const T *arr, size_t len)`！**
 
 ### C 字符串的两副面孔
@@ -122,15 +126,15 @@ C 没有原生 `String` 类型，所谓 C 字符串只是“以字节 `0x00`（�
 
 1. `const char *lit = "hello";`：`lit` 本身是一个 8 字节指针，指向 ELF 只读段 `.rodata` 里的 `"hello\0"`。试图执行
    `lit[0] = 'H'` 会立刻触发硬件保护崩溃（`SIGSEGV`）。
-2. `char buf[] = "hello";`：在栈上开辟一个 **6 字节**的可写数组并拷贝 `'h','e','l','l','o','\0'`。注意： **`strlen(buf)` 是
+2. `char buf[] = "hello";`：在栈上开辟一个 **6 字节**的可写数组并拷贝 `'h','e','l','l','o','\0'`。注意：**`strlen(buf)` 是
    5（不含 `'\0'`），`sizeof(buf)` 是 6（含 `'\0'`）！** 申请堆内存拷贝字符串时，永远要分配 `strlen(s) + 1` 字节——漏掉那 1
    字节就是经典的 Off-by-One 堆越界。
 
 > **立即动手：运行实验 2**
 >
-源码位于 [02_double_ptr_and_array_decay.c](../../labs/lab02_craft_utils/exercises/w03a_c_bootcamp/02_double_ptr_and_array_decay.c)：
+> 源码位于 [02_double_ptr_and_array_decay.c](../../labs/lab02_craft_utils/exercises/w03a_c_bootcamp/02_double_ptr_and_array_decay.c)：
 > ```bash
-> gcc -std=c23 -Wall -Wextra -pedantic -g \
+> gcc-14 -std=c23 -Wall -Wextra -pedantic -g \
 >     labs/lab02_craft_utils/exercises/w03a_c_bootcamp/02_double_ptr_and_array_decay.c \
 >     -o /tmp/w03a_02 && /tmp/w03a_02
 > ```
@@ -177,9 +181,9 @@ writable = "Hello" (strlen=5, sizeof(writable)=6 [含尾部 '\0'])
 
 > **立即动手：运行实验 3**
 >
-源码位于 [03_memory_regions_and_padding.c](../../labs/lab02_craft_utils/exercises/w03a_c_bootcamp/03_memory_regions_and_padding.c)：
+> 源码位于 [03_memory_regions_and_padding.c](../../labs/lab02_craft_utils/exercises/w03a_c_bootcamp/03_memory_regions_and_padding.c)：
 > ```bash
-> gcc -std=c23 -Wall -Wextra -pedantic -g \
+> gcc-14 -std=c23 -Wall -Wextra -pedantic -g \
 >     labs/lab02_craft_utils/exercises/w03a_c_bootcamp/03_memory_regions_and_padding.c \
 >     -o /tmp/w03a_03 && /tmp/w03a_03
 > ```
@@ -223,8 +227,8 @@ struct CompactLayout : sizeof = 16, alignof = 8 | offset(b)=0, offset(a)=8, offs
    ```
 2. **绝不调用 `realloc(ptr, 0)`**：在 ISO C23 标准里，传 `0` 给 `realloc` 已经是 **未定义行为（UB）**。需要清空或缩为 0 时请显式
    `free(ptr); ptr = nullptr;`。
-3. **释放后立刻置空（`free(p); p = nullptr;`）**：因为 `free(nullptr)` 在 C 标准里保证是安全无操作的，释放后立即置空就能让你的析构函数天然幂等，彻底消灭
-   Double-Free 和悬垂指针。
+3. **释放后立刻置空（`free(p); p = nullptr;`）**：因为 `free(nullptr)` 在 C
+   标准里保证是安全无操作的，释放后立即置空就能让你的析构函数天然幂等，避免同一指针被重复释放（Double-Free）及后续悬垂使用。
 4. **分配前先防整数溢出（使用 C23 `<stdckdint.h>`）**：
     - 错误写法：`if (s->len + n + 1 > SIZE_MAX)` —— **永远为假！** 无符号数溢出后会绕回一个很小的数，导致 `malloc`
       分配出极小的块，紧接着 `memcpy` 触发严重堆溢出漏洞。
@@ -342,6 +346,23 @@ ABI 下 `va_list` 内部维护着读取游标，第一次调用后游标已经�
 4. **自问自答**（答不上来就回看第 5 节）：
     - 为什么头文件里加了 `#ifndef ... #define ... #endif`，在头文件里写 `int g_x = 1;` 依然会导致链接报错？
     - 函数内部 `static int n = 0;` 和文件顶层 `static int n = 0;` 分别改变了什么？
+
+<details>
+<summary>参考提示 / 答案</summary>
+
+- **第 3 题 `struct Quiz` 内存布局（x86-64 System V ABI）**：
+    - 原顺序 `{ char a; int b; char c; double d; short e; }`：`offset(a)=0`（1B + 3B 填充）-> `offset(b)=4`（4B）->
+      `offset(c)=8`（1B + 7B 填充）-> `offset(d)=16`（8B）-> `offset(e)=24`（2B + 6B 末尾填充对齐到 `alignof=8`）。总计
+      **`sizeof == 32` 字节**。
+    - 按对齐从大到小重排 `{ double d; int b; short e; char a; char c; }`：`offset(d)=0` -> `offset(b)=8` ->
+      `offset(e)=12` -> `offset(a)=14` -> `offset(c)=15`。总计 **`sizeof == 16` 字节**，直接省下 **16 字节（50%）**！
+- **第 4 题（头文件 Include Guard 与 `static` 双重含义）**：
+    - `#ifndef ... #endif` 只在**单个翻译单元**的预处理阶段防重复展开；两个 `.c` 各自 `#include` 后都会生成一份全局强符号
+      `g_x`（`D`），链接阶段合并 `.o` 时触发 `multiple definition of 'g_x'`。
+    - 函数内部 `static int n = 0;` 改变的是**存储期/生命周期**（从栈移到 `.bss`/`.data`，跨调用保留值，但作用域仍限函数内）；文件顶层
+      `static int n = 0;` 改变的是**链接可见性**（内部链接 Internal Linkage，仅本 `.c` 可见，符号表中为小写 `d`/`b`/`t`）。
+
+</details>
 
 清理临时二进制：
 

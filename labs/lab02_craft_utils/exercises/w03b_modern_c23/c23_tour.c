@@ -35,14 +35,29 @@ typedef struct
 
 [[nodiscard]] static packet_t* packet_create(const char* msg)
 {
+    if (msg == nullptr)
+    {
+        return nullptr;
+    }
     auto n = strlen(msg);
-    auto p = (packet_t*)malloc(sizeof(packet_t) + n + 1);
+    if (n > UINT32_MAX)
+    {
+        return nullptr;
+    }
+    size_t payload_size = 0;
+    size_t total_size = 0;
+    if (ckd_add(&payload_size, n, (size_t)1)
+        || ckd_add(&total_size, sizeof(packet_t), payload_size))
+    {
+        return nullptr;
+    }
+    auto p = (packet_t*)malloc(total_size);
     if (p == nullptr)
     {
         return nullptr;
     }
     p->len = (uint32_t)n;
-    memcpy(p->text, msg, n + 1);
+    memcpy(p->text, msg, payload_size);
     return p;
 }
 
@@ -80,7 +95,7 @@ int main()
            sizeof(ctr), alignof(struct AlignedCounter), (unsigned long long)ctr.hits);
 
     const char* kv = "port=8080";
-    auto eq = strchr(kv, '='); /* C23 下推导为 const char * */
+    auto eq = strchr(kv, '='); /* C23 const-preserving strchr 需 glibc 2.43+（Ubuntu 24.04 glibc 2.39 返回 char*） */
     if (eq != nullptr)
     {
         printf("const-preserving strchr 找到键值: \"%s\"\n", eq + 1);

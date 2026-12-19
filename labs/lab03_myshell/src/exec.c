@@ -10,7 +10,26 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+
+bool shell_set_foreground_pgrp(const shell_context_t* ctx, pid_t pgid)
+{
+    if (ctx == nullptr || !ctx->is_interactive || pgid <= 0)
+    {
+        return true;
+    }
+    if (tcsetpgrp(ctx->tty_fd, pgid) < 0)
+    {
+        if (errno != ENOTTY)
+        {
+            fprintf(stderr, "myshell: tcsetpgrp(%ld): %s\n", (long)pgid,
+                    strerror(errno));
+        }
+        return false;
+    }
+    return true;
+}
 
 void shell_context_init(shell_context_t* ctx)
 {
@@ -166,16 +185,88 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
 
     if (saved_stdin >= 0)
     {
-        (void)dup2(saved_stdin, STDIN_FILENO);
+        if (dup2(saved_stdin, STDIN_FILENO) < 0)
+        {
+            fprintf(stderr, "myshell: failed to restore stdin: %s\n",
+                    strerror(errno));
+            ctx->last_exit_code = SHELL_EXIT_GENERAL_ERR;
+            status = SHELL_ERR_IO;
+        }
         (void)close(saved_stdin);
     }
     if (saved_stdout >= 0)
     {
-        (void)dup2(saved_stdout, STDOUT_FILENO);
+        if (dup2(saved_stdout, STDOUT_FILENO) < 0)
+        {
+            fprintf(stderr, "myshell: failed to restore stdout: %s\n",
+                    strerror(errno));
+            ctx->last_exit_code = SHELL_EXIT_GENERAL_ERR;
+            status = SHELL_ERR_IO;
+        }
         (void)close(saved_stdout);
     }
 
     return status;
+}
+
+static void terminate_and_reap(pid_t pgid, pid_t* pids, size_t count)
+{
+    if (pgid <= 0 || count == 0)
+    {
+        return;
+    }
+    (void)kill(-pgid, SIGTERM);
+
+    bool alive[SHELL_MAX_COMMANDS] = {};
+    size_t remaining = 0;
+    size_t limit = (count > SHELL_MAX_COMMANDS) ? SHELL_MAX_COMMANDS : count;
+    for (size_t i = 0; i < limit; ++i)
+    {
+        if (pids[i] > 0)
+        {
+            alive[i] = true;
+            remaining++;
+        }
+    }
+
+    constexpr int max_polls = 20; // 20 * 5ms = 100ms grace period before SIGKILL
+    constexpr struct timespec poll_sleep = {.tv_sec = 0, .tv_nsec = 5'000'000L};
+
+    for (int poll = 0; poll < max_polls && remaining > 0; ++poll)
+    {
+        for (size_t i = 0; i < limit; ++i)
+        {
+            if (!alive[i])
+            {
+                continue;
+            }
+            auto wpid = waitpid(pids[i], nullptr, WNOHANG);
+            if (wpid == pids[i] || (wpid < 0 && errno == ECHILD))
+            {
+                alive[i] = false;
+                remaining--;
+            }
+        }
+        if (remaining > 0)
+        {
+            (void)nanosleep(&poll_sleep, nullptr);
+        }
+    }
+
+    if (remaining > 0)
+    {
+        (void)kill(-pgid, SIGKILL);
+        for (size_t i = 0; i < limit; ++i)
+        {
+            if (!alive[i])
+            {
+                continue;
+            }
+            while (waitpid(pids[i], nullptr, 0) < 0 && errno == EINTR)
+            {
+            }
+        }
+    }
 }
 
 [[nodiscard]] int wait_for_foreground_job(shell_context_t* ctx,
@@ -185,9 +276,11 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
                                           const char* command,
                                           int existing_job_id)
 {
+    size_t limit =
+        (proc_count > SHELL_MAX_COMMANDS) ? SHELL_MAX_COMMANDS : proc_count;
     size_t remaining = 0;
     pid_t last_pid = 0;
-    for (size_t i = 0; i < proc_count; ++i)
+    for (size_t i = 0; i < limit; ++i)
     {
         if (pids[i] > 0)
         {
@@ -195,15 +288,16 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
             last_pid = pids[i];
         }
     }
+    pid_t orig_last_pid = last_pid;
 
-    if (ctx->is_interactive && pgid > 0)
-    {
-        (void)tcsetpgrp(ctx->tty_fd, pgid);
-    }
+    (void)shell_set_foreground_pgrp(ctx, pgid);
 
     int exit_code = SHELL_EXIT_OK;
+    int last_stage_code = SHELL_EXIT_OK;
     bool has_last_stage_code = false;
     bool stopped = false;
+    bool proc_stopped[SHELL_MAX_COMMANDS] = {};
+    size_t stopped_count = 0;
 
     while (remaining > 0)
     {
@@ -226,6 +320,84 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
 
         if (WIFSTOPPED(status))
         {
+            for (size_t i = 0; i < limit; ++i)
+            {
+                if (pids[i] == wpid && !proc_stopped[i])
+                {
+                    proc_stopped[i] = true;
+                    stopped_count++;
+                    break;
+                }
+            }
+
+            // Drain any additional non-blocking sibling state changes in the same pgid.
+            for (;;)
+            {
+                int st = 0;
+                auto spid = waitpid(-pgid, &st, WUNTRACED | WNOHANG);
+                if (spid < 0)
+                {
+                    if (errno == EINTR)
+                    {
+                        continue;
+                    }
+                    break;
+                }
+                if (spid == 0)
+                {
+                    break;
+                }
+                if (WIFEXITED(st) || WIFSIGNALED(st))
+                {
+                    int code = WIFEXITED(st)
+                                   ? WEXITSTATUS(st)
+                                   : (SHELL_EXIT_SIGNAL_BASE + WTERMSIG(st));
+                    if (spid == orig_last_pid)
+                    {
+                        last_stage_code = code;
+                        has_last_stage_code = true;
+                    }
+                    for (size_t i = 0; i < limit; ++i)
+                    {
+                        if (pids[i] == spid)
+                        {
+                            pids[i] = 0;
+                            if (proc_stopped[i])
+                            {
+                                proc_stopped[i] = false;
+                                if (stopped_count > 0)
+                                {
+                                    stopped_count--;
+                                }
+                            }
+                            if (remaining > 0)
+                            {
+                                remaining--;
+                            }
+                            break;
+                        }
+                    }
+                }
+                else if (WIFSTOPPED(st))
+                {
+                    for (size_t i = 0; i < limit; ++i)
+                    {
+                        if (pids[i] == spid && !proc_stopped[i])
+                        {
+                            proc_stopped[i] = true;
+                            stopped_count++;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (remaining == 0)
+            {
+                exit_code = has_last_stage_code ? last_stage_code : exit_code;
+                break;
+            }
+
             stopped = true;
             exit_code = SHELL_EXIT_SIGNAL_BASE + WSTOPSIG(status);
             if (existing_job_id > 0)
@@ -235,6 +407,15 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
                 {
                     existing->state = JOB_STOPPED;
                     existing->alive_count = remaining;
+                    existing->stopped_count = stopped_count;
+                    for (size_t i = 0; i < limit; ++i)
+                    {
+                        existing->proc_stopped[i] = proc_stopped[i];
+                    }
+                    if (has_last_stage_code)
+                    {
+                        existing->exit_code = last_stage_code;
+                    }
                     existing->notified = true;
                     printf("\n[%d] %-8s (pgid=%ld)  %s\n", existing->job_id,
                            job_state_name(existing->state), (long)existing->pgid,
@@ -243,10 +424,24 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
             }
             else
             {
-                int jid = job_add(&ctx->jobs, pgid, pids, proc_count,
+                int jid = job_add(&ctx->jobs, pgid, pids, limit,
                                   JOB_STOPPED, command);
                 if (jid > 0)
                 {
+                    auto added = job_find_by_id(&ctx->jobs, jid);
+                    if (added != nullptr)
+                    {
+                        added->stopped_count = stopped_count;
+                        for (size_t i = 0; i < limit; ++i)
+                        {
+                            added->proc_stopped[i] = proc_stopped[i];
+                        }
+                        added->last_pid = orig_last_pid;
+                        if (has_last_stage_code)
+                        {
+                            added->exit_code = last_stage_code;
+                        }
+                    }
                     printf("\n[%d] %-8s (pgid=%ld)  %s\n", jid,
                            job_state_name(JOB_STOPPED), (long)pgid,
                            (command != nullptr) ? command : "");
@@ -269,6 +464,7 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
             if (wpid == last_pid)
             {
                 exit_code = code;
+                last_stage_code = code;
                 has_last_stage_code = true;
             }
             else if (!has_last_stage_code)
@@ -280,11 +476,19 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
             {
                 putchar('\n');
             }
-            for (size_t i = 0; i < proc_count; ++i)
+            for (size_t i = 0; i < limit; ++i)
             {
                 if (pids[i] == wpid)
                 {
                     pids[i] = 0;
+                    if (proc_stopped[i])
+                    {
+                        proc_stopped[i] = false;
+                        if (stopped_count > 0)
+                        {
+                            stopped_count--;
+                        }
+                    }
                     remaining--;
                     break;
                 }
@@ -297,10 +501,7 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
         (void)job_remove(&ctx->jobs, existing_job_id);
     }
 
-    if (ctx->is_interactive)
-    {
-        (void)tcsetpgrp(ctx->tty_fd, ctx->shell_pgid);
-    }
+    (void)shell_set_foreground_pgrp(ctx, ctx->shell_pgid);
 
     return exit_code;
 }
@@ -311,6 +512,13 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
     if (ctx == nullptr || pipeline == nullptr || pipeline->count == 0)
     {
         return SHELL_EMPTY;
+    }
+    if (pipeline->count > SHELL_MAX_COMMANDS)
+    {
+        fprintf(stderr, "myshell: pipeline exceeds maximum of %zu commands\n",
+                SHELL_MAX_COMMANDS);
+        ctx->last_exit_code = SHELL_EXIT_GENERAL_ERR;
+        return SHELL_ERR_LIMIT;
     }
 
     // Single non-background built-in runs directly in the parent shell process
@@ -326,6 +534,16 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
     size_t forked_count = 0;
     pid_t pgid = 0;
     int prev_read_fd = -1;
+    int sync_fds[2] = {-1, -1};
+
+    // O_CLOEXEC barrier pipe ensures parent finishes setpgid() and tcsetpgrp()
+    // before any child calls execvp() (eliminates foreground SIGTTIN race).
+    if (pipe2(sync_fds, O_CLOEXEC) < 0)
+    {
+        fprintf(stderr, "myshell: pipe2(sync): %s\n", strerror(errno));
+        ctx->last_exit_code = SHELL_EXIT_GENERAL_ERR;
+        return SHELL_ERR_EXEC;
+    }
 
     for (size_t i = 0; i < stage_count; ++i)
     {
@@ -342,17 +560,9 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
                 {
                     (void)close(prev_read_fd);
                 }
-                if (pgid > 0)
-                {
-                    (void)kill(-pgid, SIGTERM);
-                    for (size_t j = 0; j < forked_count; ++j)
-                    {
-                        while (waitpid(pids[j], nullptr, 0) < 0 &&
-                            errno == EINTR)
-                        {
-                        }
-                    }
-                }
+                (void)close(sync_fds[0]);
+                (void)close(sync_fds[1]);
+                terminate_and_reap(pgid, pids, forked_count);
                 ctx->last_exit_code = SHELL_EXIT_GENERAL_ERR;
                 return SHELL_ERR_EXEC;
             }
@@ -375,17 +585,9 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
                 (void)close(pipe_fds[0]);
                 (void)close(pipe_fds[1]);
             }
-            if (pgid > 0)
-            {
-                (void)kill(-pgid, SIGTERM);
-                for (size_t j = 0; j < forked_count; ++j)
-                {
-                    while (waitpid(pids[j], nullptr, 0) < 0 &&
-                        errno == EINTR)
-                    {
-                    }
-                }
-            }
+            (void)close(sync_fds[0]);
+            (void)close(sync_fds[1]);
+            terminate_and_reap(pgid, pids, forked_count);
             ctx->last_exit_code = SHELL_EXIT_GENERAL_ERR;
             return SHELL_ERR_EXEC;
         }
@@ -395,6 +597,21 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
             // Child process
             pid_t child_pgid = (pgid == 0) ? getpid() : pgid;
             (void)setpgid(0, child_pgid);
+            (void)close(sync_fds[1]);
+
+            char sync_byte = 0;
+            ssize_t sync_n = 0;
+            do
+            {
+                sync_n = read(sync_fds[0], &sync_byte, 1);
+            }
+            while (sync_n < 0 && errno == EINTR);
+            (void)close(sync_fds[0]);
+            if (sync_n != 1 || sync_byte != 'G')
+            {
+                _exit(SHELL_EXIT_GENERAL_ERR);
+            }
+
             reset_child_signals();
 
             if (prev_read_fd >= 0)
@@ -466,6 +683,29 @@ execute_single_builtin(shell_context_t* ctx, const command_t* cmd)
     {
         (void)close(prev_read_fd);
     }
+    (void)close(sync_fds[0]);
+
+    if (!pipeline->background)
+    {
+        (void)shell_set_foreground_pgrp(ctx, pgid);
+    }
+
+    // Release children now that process group and foreground tty are configured.
+    for (size_t i = 0; i < forked_count; ++i)
+    {
+        constexpr char go_byte = 'G';
+        ssize_t wr = 0;
+        do
+        {
+            wr = write(sync_fds[1], &go_byte, 1);
+        }
+        while (wr < 0 && errno == EINTR);
+        if (wr <= 0)
+        {
+            break;
+        }
+    }
+    (void)close(sync_fds[1]);
 
     if (pipeline->background)
     {

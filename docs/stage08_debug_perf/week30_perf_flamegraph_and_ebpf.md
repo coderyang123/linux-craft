@@ -12,7 +12,7 @@
 
 ### 1.1 Brendan Gregg 的 USE 方法（Utilization, Saturation, Errors）
 
-核心法则： **对系统中的每一项物理或逻辑资源，依次检查其利用率、饱和度与错误数**。
+核心法则：**对系统中的每一项物理或逻辑资源，依次检查其利用率、饱和度与错误数**。
 
 - **Utilization（利用率）**：资源在观测周期内处于忙碌状态的时间百分比（如 CPU 85%、磁盘 util 98%），或容量占比（如内存使用率）。
 - **Saturation（饱和度）**：资源无法立即处理、被迫排队等待的工作量（如 CPU Run Queue 长度、磁盘 I/O 队列深度、TCP 全连接队列溢出）。
@@ -35,7 +35,7 @@
 
 - **Rate（速率）**：每秒处理的请求数（QPS / RPS）。
 - **Errors（错误率）**：每秒失败请求数占比（HTTP 5xx、超时、协议解析失败）。
-- **Duration（延迟分布）**：请求耗时直方图—— **永远不要只看平均值（Mean）**，必须关注 **P50、P95、P99、P99.9** 尾延迟。
+- **Duration（延迟分布）**：请求耗时直方图——**永远不要只看平均值（Mean）**，必须关注 **P50、P95、P99、P99.9** 尾延迟。
 
 > **双剑合璧实战流程**：先通过 **RED** 发现“P99 延迟从 2ms 飙升至 80ms”，再用 **USE** 快速锁定“是 CPU
 > 饱和、内存抖动、磁盘队列拥塞还是锁竞争”，最后用 **`perf` 火焰图 / `bpftrace`** 精确定位到罪魁祸首的函数与代码行！
@@ -62,8 +62,8 @@ strace -e trace=openat,stat,connect,futex ./build/bin/craft_daemon_demo --foregr
 ```
 
 > **重要警示**：`strace` 每次拦截系统调用都会触发 2 次额外的进程上下文切换（目标进程暂停 -> 切到 `strace` 读取寄存器 ->
-> 恢复目标进程），在高频系统调用场景下可能让程序变慢 **10x ~ 100x**！因此 **切勿在核心线上高吞吐进程上长时间挂载全量
-`strace`**，生产环境应改用 **eBPF / `bpftrace`**。
+> 恢复目标进程），在高频系统调用场景下可能让程序变慢 **10x ~ 100x**！因此**切勿在核心线上高吞吐进程上长时间挂载全量
+> `strace`**，生产环境应改用 **eBPF / `bpftrace`**。
 
 ### 2.2 `ltrace`：追踪共享库函数调用
 
@@ -84,8 +84,8 @@ ltrace -e malloc+free+realloc -T ./my_app
 
 ### 3.1 `perf` 底层硬件采样架构
 
-现代 x86-64 / ARM64 CPU 内部集成了一组专用的硬件寄存器—— **PMU（Performance Monitoring Unit，性能监控单元）**
-。它们在硬件电路层面并行统计时钟周期、退役指令数、L1/L2/LLC 缓存命中与失效、分支预测失败， **统计本身几乎零 CPU 损耗**。
+现代 x86-64 / ARM64 CPU 内部集成了一组专用的硬件寄存器——**PMU（Performance Monitoring Unit，性能监控单元）**。
+它们在硬件电路层面并行统计时钟周期、退役指令数、L1/L2/LLC 缓存命中与失效、分支预测失败，**统计本身几乎零 CPU 损耗**。
 
 ```
 +-----------------------------------------------------------------------------+
@@ -162,11 +162,13 @@ perf stat -e cycles,instructions,cache-references,cache-misses,L1-dcache-loads,L
 ### 4.1 生成高质量火焰图的完整流水线
 
 1. **编译选项准备**：务必开启 `-g -fno-omit-frame-pointer`（本实验 `perf_arena` 已在 `CMakeLists.txt` 中自动配置），避免
-   `-O2` 默认省略帧指针 `%rbp` 导致栈回溯断裂。若无法重编依赖库，可使用 `--call-graph dwarf`。
+   `-O2` 默认省略帧指针 `%rbp` 导致栈回溯断裂，从而使用低开销的 `--call-graph fp`。若无法重编第三方依赖库，则改用
+   `--call-graph dwarf`。
 2. **采样与折叠渲染**：
    ```bash
    # Step 1: 以 99Hz（刻意选素数/非整数频率，避免与 100Hz 定时任务共振产生锁相偏差！）采样调用栈
-   perf record -F 99 -g --call-graph dwarf -o perf.data -- ./build/bin/perf_arena --mode=naive --bench=cache
+   # （perf_arena 已启用 -fno-omit-frame-pointer，使用 fp 栈展开；未保留帧指针的第三方库改用 --call-graph dwarf）
+   perf record -F 99 -g --call-graph fp -o perf.data -- ./build/bin/perf_arena --mode=naive --bench=cache
 
    # Step 2: 导出可读调用栈文本
    perf script -i perf.data > out.perf
@@ -259,9 +261,11 @@ tracepoint:syscalls:sys_exit_write  /@start[tid]/ {
 }'
 
 # 2. Off-CPU 阻塞分析：统计每个进程被调度器切出 CPU（等待 I/O 或锁）的阻塞微秒直方图
+# 注意：内核 prev_state (__state) 是位掩码字段，bit 0 = TASK_INTERRUPTIBLE (1)，bit 1 = TASK_UNINTERRUPTIBLE (2)，
+# 必须用按位与 (args->prev_state & 3) != 0 判断，避免漏掉 TASK_KILLABLE/TASK_IDLE 等组合状态！
 sudo bpftrace -e '
 tracepoint:sched:sched_switch {
-    if (args->prev_state == 1 || args->prev_state == 2) {
+    if ((args->prev_state & 3) != 0) {
         @offcpu[args->prev_pid] = nsecs;
     }
     $s = @offcpu[args->next_pid];
@@ -277,13 +281,14 @@ tracepoint:syscalls:sys_enter_openat {
     printf("%-8d %-16s %s\n", pid, comm, str(args->filename));
 }'
 
-# 4. 实时捕获 TCP 重传事件（网络抖动、丢包定位神器，含四元组与 TCP 状态）
+# 4. 实时捕获 TCP 重传事件（兼容 IPv4 与 IPv6，按 args->family 选择地址字段）
 sudo bpftrace -e '
 tracepoint:tcp:tcp_retransmit_skb {
+    $src = (args->family == 2) ? ntop(args->family, args->saddr) : ntop(args->family, args->saddr_v6);
+    $dst = (args->family == 2) ? ntop(args->family, args->daddr) : ntop(args->family, args->daddr_v6);
     printf("%s PID=%-6d %s:%d -> %s:%d state=%d\n",
            strftime("%H:%M:%S", nsecs), pid,
-           ntop(args->saddr), args->sport,
-           ntop(args->daddr), args->dport, args->state);
+           $src, args->sport, $dst, args->dport, args->state);
 }'
 
 # 5. 用户态 uprobe：零改代码动态统计指定 C23 函数耗时（微秒直方图）

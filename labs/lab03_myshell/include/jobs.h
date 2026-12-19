@@ -19,8 +19,11 @@ typedef struct
     int job_id;
     pid_t pgid;
     pid_t pids[SHELL_MAX_COMMANDS];
+    bool proc_stopped[SHELL_MAX_COMMANDS];
+    pid_t last_pid;
     size_t proc_count;
     size_t alive_count;
+    size_t stopped_count;
     enum JobState state;
     int exit_code;
     bool in_use;

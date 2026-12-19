@@ -8,6 +8,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
+#include <stdckdint.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -54,7 +55,6 @@ struct craft_threadpool
     pthread_mutex_t global_mutex;
     craft_task_t* global_head;
     craft_task_t* global_tail;
-    size_t global_count;
 
     pthread_mutex_t park_mutex;
     pthread_cond_t work_cond;
@@ -65,6 +65,7 @@ struct craft_threadpool
     alignas(WS_CACHE_LINE_SIZE) _Atomic int64_t queued_tasks;
     alignas(WS_CACHE_LINE_SIZE) _Atomic size_t sleeping_workers;
     alignas(WS_CACHE_LINE_SIZE) _Atomic bool accepting;
+    alignas(WS_CACHE_LINE_SIZE) _Atomic size_t active_submitters;
 };
 
 static_assert(alignof(craft_threadpool_t) == WS_CACHE_LINE_SIZE);
@@ -160,7 +161,6 @@ static void global_queue_push(craft_threadpool_t* tp, craft_task_t* task)
         tp->global_head = task;
         tp->global_tail = task;
     }
-    tp->global_count += 1;
     pthread_mutex_unlock(&tp->global_mutex);
 }
 
@@ -176,7 +176,6 @@ static craft_task_t* global_queue_pop(craft_threadpool_t* tp)
             tp->global_tail = nullptr;
         }
         task->next = nullptr;
-        tp->global_count -= 1;
     }
     pthread_mutex_unlock(&tp->global_mutex);
     return task;
@@ -342,15 +341,28 @@ static bool craft_tp_submit_internal(
     }
 
     bool is_internal_worker = (tls_worker_pool == tp && tls_worker_id >= 0);
-    if (!is_internal_worker &&
-        !atomic_load_explicit(&tp->accepting, memory_order_acquire))
+    if (!is_internal_worker)
     {
-        return false;
+        /*
+         * Dekker seq_cst gate against craft_tp_shutdown()/craft_tp_destroy():
+         * publish active_submitters += 1 BEFORE reading accepting. Shutdown
+         * publishes accepting = false BEFORE reading active_submitters == 0.
+         */
+        atomic_fetch_add_explicit(&tp->active_submitters, 1, memory_order_seq_cst);
+        if (!atomic_load_explicit(&tp->accepting, memory_order_seq_cst))
+        {
+            atomic_fetch_sub_explicit(&tp->active_submitters, 1, memory_order_release);
+            return false;
+        }
     }
 
     craft_task_t* task = malloc(sizeof(*task));
     if (task == nullptr)
     {
+        if (!is_internal_worker)
+        {
+            atomic_fetch_sub_explicit(&tp->active_submitters, 1, memory_order_release);
+        }
         return false;
     }
 
@@ -362,6 +374,14 @@ static bool craft_tp_submit_internal(
     };
 
     atomic_fetch_add_explicit(&tp->inflight_tasks, 1, memory_order_acq_rel);
+
+    /*
+     * Publish queued_tasks += 1 BEFORE pushing so a thief/worker that pops the
+     * task immediately can never decrement queued_tasks below zero. The seq_cst
+     * read of sleeping_workers AFTER push still pairs with the worker's seq_cst
+     * sleeping_workers += 1 -> queued_tasks <= 0 check, preventing lost wakeups.
+     */
+    atomic_fetch_add_explicit(&tp->queued_tasks, 1, memory_order_seq_cst);
 
     bool pushed_local = false;
     if (is_internal_worker)
@@ -375,14 +395,16 @@ static bool craft_tp_submit_internal(
         global_queue_push(tp, task);
     }
 
-    /* Dekker seq_cst wakeup: publish queued_tasks += 1 BEFORE reading sleeping_workers. */
-    atomic_fetch_add_explicit(&tp->queued_tasks, 1, memory_order_seq_cst);
-
     if (atomic_load_explicit(&tp->sleeping_workers, memory_order_seq_cst) > 0)
     {
         pthread_mutex_lock(&tp->park_mutex);
         pthread_cond_signal(&tp->work_cond);
         pthread_mutex_unlock(&tp->park_mutex);
+    }
+
+    if (!is_internal_worker)
+    {
+        atomic_fetch_sub_explicit(&tp->active_submitters, 1, memory_order_release);
     }
 
     return true;
@@ -393,6 +415,12 @@ craft_threadpool_t* craft_tp_create(size_t num_workers)
     if (num_workers == 0)
     {
         num_workers = detect_online_cpus();
+    }
+
+    size_t workers_bytes = 0;
+    if (ckd_mul(&workers_bytes, num_workers, sizeof(craft_worker_t)))
+    {
+        return nullptr;
     }
 
     craft_threadpool_t* tp = aligned_alloc(
@@ -406,13 +434,13 @@ craft_threadpool_t* craft_tp_create(size_t num_workers)
     tp->num_workers = num_workers;
     tp->global_head = nullptr;
     tp->global_tail = nullptr;
-    tp->global_count = 0;
     tp->shutdown = false;
 
     atomic_init(&tp->inflight_tasks, (size_t)0);
     atomic_init(&tp->queued_tasks, (int64_t)0);
     atomic_init(&tp->sleeping_workers, (size_t)0);
     atomic_init(&tp->accepting, true);
+    atomic_init(&tp->active_submitters, (size_t)0);
 
     if (pthread_mutex_init(&tp->global_mutex, nullptr) != 0)
     {
@@ -444,7 +472,6 @@ craft_threadpool_t* craft_tp_create(size_t num_workers)
         return nullptr;
     }
 
-    size_t workers_bytes = num_workers * sizeof(craft_worker_t);
     tp->workers = aligned_alloc(alignof(craft_worker_t), workers_bytes);
     if (tp->workers == nullptr)
     {
@@ -544,6 +571,26 @@ void craft_tp_wait_idle(craft_threadpool_t* tp)
     pthread_mutex_unlock(&tp->park_mutex);
 }
 
+void craft_tp_shutdown(craft_threadpool_t* tp)
+{
+    if (tp == nullptr)
+    {
+        return;
+    }
+
+    /*
+     * Reject new external submissions before waiting for any in-flight external
+     * submitter to finish publishing its task and releasing active_submitters.
+     */
+    atomic_store_explicit(&tp->accepting, false, memory_order_seq_cst);
+    while (atomic_load_explicit(&tp->active_submitters, memory_order_seq_cst) != 0)
+    {
+        sched_yield();
+    }
+
+    craft_tp_wait_idle(tp);
+}
+
 void craft_tp_destroy(craft_threadpool_t* tp)
 {
     if (tp == nullptr)
@@ -551,9 +598,7 @@ void craft_tp_destroy(craft_threadpool_t* tp)
         return;
     }
 
-    /* Reject new external submissions while draining already-accepted work. */
-    atomic_store_explicit(&tp->accepting, false, memory_order_release);
-    craft_tp_wait_idle(tp);
+    craft_tp_shutdown(tp);
 
     pthread_mutex_lock(&tp->park_mutex);
     tp->shutdown = true;

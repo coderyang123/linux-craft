@@ -8,7 +8,7 @@
 
 ## 1. Linux 1:1 线程模型：内核眼中“没有线程”
 
-在 Linux 内核调度器（CFS / EEVDF）的视角里， **并不存在独立于进程之外的“线程数据结构”**。无论是进程还是线程，在内核中都是一个一等公民——
+在 Linux 内核调度器（CFS / EEVDF）的视角里，**并不存在独立于进程之外的“线程数据结构”**。无论是进程还是线程，在内核中都是一个一等公民——
 `struct task_struct`（常称为轻量级进程，LWP）。
 
 glibc 的 NPTL（Native POSIX Threads Library）采用严格的 **1:1 线程模型**：用户态每调用一次 `pthread_create()`，内核就通过
@@ -49,9 +49,12 @@ clone(
     CLONE_SIGHAND |  /* 共享信号处理函数表 (sighand_struct) */
     CLONE_THREAD  |  /* 归入同一个线程组：共享 TGID，向进程发信号可路由到组内线程 */
     CLONE_SETTLS  |  /* 为新线程写入独立的 TLS 基址寄存器 (x86-64 %fs) */
-    CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_SYSVSEM | CLONE_DETACHED
+    CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_SYSVSEM
 )
 ```
+
+> **提示**：早期资料常见 `CLONE_DETACHED` 标志，但自 Linux 2.6 起该标志已成为空操作（no-op），现代 glibc（如 Ubuntu 24.04 的
+> glibc 2.39）已不再依赖它。
 
 > **关键细节 `CLONE_CHILD_CLEARTID`**：内核会在线程退出时自动将用户态指定的地址清零，并对其执行一次 `futex(FUTEX_WAKE)`
 > ——这正是 `pthread_join()` 无需忙等就能在线程退出瞬间被精准唤醒的内核机制！
@@ -96,8 +99,8 @@ ps -L -o pid,lwp,psr,stat,comm -p <PID>
 ### 2.1 Guard Page 的防御价值
 
 - 栈底部紧邻一块权限为 `PROT_NONE`（不可读、不可写、不可执行）的物理零开销保护页（Guard Page）。
-- 当无限递归或过大的栈上数组导致栈溢出触碰到 Guard Page 时，MMU 立即产生缺页异常，内核向进程投递 `SIGSEGV`
-  ，阻止栈溢出悄无声息地踩踏相邻线程的栈内存！
+- 当无限递归或过大的栈上数组导致栈溢出触碰到 Guard Page 时，MMU 立即产生缺页异常，内核向进程投递 `SIGSEGV`，
+  阻止栈溢出悄无声息地踩踏相邻线程的栈内存！
 - **隐蔽陷阱**：如果在栈上一次性声明超大局部数组（例如 `char buf[2 * 1024 * 1024];`），编译器可能直接把 `%rsp` 向下跳过 4
   KiB 的 Guard Page，落入相邻线程栈内造成跨线程内存破坏！因此大对象必须使用堆分配，或开启 `-fstack-clash-protection`。
 
@@ -140,7 +143,7 @@ int main() {
 
 ## 3. C23 `thread_local` 与硬件级 TLS 寻址机制
 
-在多线程程序中，许多热点状态需要 **每个线程独享一份实例**——例如 `errno`、内存分配器的每线程缓存（tcache），以及我们在
+在多线程程序中，许多热点状态需要**每个线程独享一份实例**——例如 `errno`、内存分配器的每线程缓存（tcache），以及我们在
 `lab05_threadpool` 中用于标识当前工作线程编号的 `tls_worker_id`。
 
 C23 直接提供原生关键字 `thread_local`（无需包含任何额外头文件）：
@@ -158,15 +161,15 @@ static thread_local int64_t tls_worker_id = -1;
 2. 当 `pthread_create()` 创建新线程时，内核通过 `arch_prctl(ARCH_SET_FS, tcb_addr)`（或 `clone` 的 `CLONE_SETTLS`）将该线程专属的
    TCB 基址写入 CPU 的 `MSR_FS_BASE` 模型特定寄存器。
 3. 线程上下文切换时，Linux 内核在 `__switch_to()` 中自动保存和恢复 `FSBASE`。
-4. 于是用户态读取 `tls_worker_id` 在 x86-64 汇编中仅需 **一条单周期访存指令**：
+4. 于是用户态读取 `tls_worker_id` 在 x86-64 汇编中仅需**一条基于 `%fs` 段前缀的访存指令（L1d 命中延迟约 4–5 周期）**：
 
 ```asm
 mov rax, QWORD PTR fs:[-8]   ; 直接基于当前核心 %fs 基址寻址，零锁、零函数调用、零哈希查找
 ```
 
 在 `lab05_threadpool` 中，正是利用了 `static thread_local int64_t tls_worker_id = -1;` 与
-`static thread_local craft_threadpool_t *tls_worker_pool = nullptr;`，让运行中的工作线程在递归提交子任务时，能在 **O (1)
-单条指令**内识别自身身份，直接绕过全局锁推送至本线程的 Chase-Lev 双端队列！
+`static thread_local craft_threadpool_t *tls_worker_pool = nullptr;`，让运行中的工作线程在递归提交子任务时，
+能在 **O(1) 单条访存指令**内识别自身身份，直接绕过全局锁推送至本线程的 Chase-Lev 双端队列！
 
 ---
 

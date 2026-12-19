@@ -1,8 +1,10 @@
 # 阶段六：Linux 进程间通信（IPC）深度剖析与零拷贝共享内存实战（第 21~24 周）
 
 > **阶段定位**：承接阶段四虚拟内存映射（`mmap`）与阶段五多线程原子同步，从单进程跨入多进程协作领域，彻底打通 Linux
-> 内核态与用户态跨进程通信全景，最终独立构建工业级 **零拷贝无锁共享内存日志系统（`lab06_shm_logger`）**。
-> **语言基准**：Pure Modern C23（ISO/IEC 9899:2024，`-std=c23 -Wall -Wextra -pedantic`）。
+> 内核态与用户态跨进程通信全景，最终研读并验证**零拷贝无锁共享内存日志系统（`lab06_shm_logger`）**（完整参考实现导读 +
+> 故障演练 + 扩展挑战，并非空框架 TDD 起步工程）。
+> **语言基准**：Pure Modern C23（ISO/IEC 9899:2024，`-std=c23 -Wall -Wextra -pedantic`，Ubuntu 24.04 请使用 `gcc-14` 或
+> Clang 19+）。
 
 ---
 
@@ -26,7 +28,10 @@
     - 生产者日志客户端：[`include/shm_logger.h`](../../labs/lab06_shm_logger/include/shm_logger.h)、[
       `src/logger_client.c`](../../labs/lab06_shm_logger/src/logger_client.c)
     - 异步落盘消费者守护进程：[`src/logger_daemon.c`](../../labs/lab06_shm_logger/src/logger_daemon.c)
-    - 多进程 `fork()` 并发集成测试：[`tests/test_shm_logger.c`](../../labs/lab06_shm_logger/tests/test_shm_logger.c)
+    - 多进程 `fork()` 并发集成测试：[`tests/test_shm_logger.c`](../../labs/lab06_shm_logger/tests/test_shm_logger.c)（
+      `lab06_shm_logger_test`）
+    - 守护进程端到端与 CLI 校验测试：[`tests/test_shm_daemon.c`](../../labs/lab06_shm_logger/tests/test_shm_daemon.c)（
+      `lab06_shm_daemon_test`）
     - 排错实战演练：[`debug_exercise.md`](../../labs/lab06_shm_logger/debug_exercise.md)
 
 ---

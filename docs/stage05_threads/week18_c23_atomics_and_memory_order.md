@@ -7,8 +7,8 @@
 
 ## 1. 硬件内存架构：为什么“代码顺序”不等于“内存可见顺序”
 
-程序员直觉中的计算机是“多个 CPU 核心直连同一块主存”。但真实的现代 CPU 主频与 DRAM 访存延迟相差 **200~300 倍**
-，为此硬件设计师引入了多级缓存、 **Store Buffer（写缓冲区）** 与 **Invalidate Queue（失效队列）**：
+程序员直觉中的计算机是“多个 CPU 核心直连同一块主存”。但真实的现代 CPU 主频与 DRAM 访存延迟相差 **200~300 倍**，
+为此硬件设计师引入了多级缓存、**Store Buffer（写缓冲区）**与 **Invalidate Queue（失效队列）**：
 
 ```
        +---------------------------+           +---------------------------+
@@ -57,18 +57,18 @@ L1/L2 缓存以 **64 字节缓存行（Cache Line）** 为单位维护四种状�
    Buffer，随即继续向下执行 `r1 = y`（从 L1 读出旧值 `0`）。此时 Core 1 执行 `y = 1; r2 = x;` 同样把 `y = 1` 放进 Core 1 的
    Store Buffer，并读出 `x == 0`。最终出现惊人的 **`r1 == 0 && r2 == 0`**！
    > 这正是 `lab05_threadpool` 中 Chase-Lev 双端队列 `pop_bottom()` 必须使用 `atomic_thread_fence(memory_order_seq_cst)`
-   （x86-64 编译为 `mfence` / `lock` 语义刷空 Store Buffer）的根本硬件原因！
+   > （x86-64 编译为 `mfence` / `lock` 语义刷空 Store Buffer）的根本硬件原因！
 2. **Invalidate Queue 导致 Load-Load / Load-Store 重排（ARM64 / RISC-V 弱内存序架构显著）**：
    Core 1 收到 `x` 的失效消息后，为加速回应 ACK，先把失效请求塞进 Invalidate Queue，稍后再真正作废 L1 里的旧 `x`。如果 Core
    1 在清空 Invalidate Queue 之前读取了 `x`，即便它已经看到了后发布的 `flag == 1`，仍可能读到陈旧的 `x == 0`！
 3. **编译器重排（Compiler Reordering）**：
-   在 `-O2` 优化下，只要不改变 **单线程视角**的最终语义，GCC/Clang
+   在 `-O2` 优化下，只要不改变**单线程视角**的最终语义，GCC/Clang
    可以自由重排普通变量的读写指令、把循环中的普通变量缓存进寄存器（导致永远看不到其他线程的修改），甚至消除冗余访存。
 
 | CPU 架构            | 内存模型         | 允许的硬件重排                                             | `acquire` / `release` 代价                               | `seq_cst` Store/Fence 代价                                   |
 |:--------------------|:-----------------|:-----------------------------------------------------------|:---------------------------------------------------------|:-------------------------------------------------------------|
 | **x86-64**          | TSO（强内存序）  | 仅 **Store-Load** 重排                                     | 仅需编译器屏障（普通 `mov` 即具备 Acquire/Release 语义） | `xchg` 或 `mov + mfence`（刷空 Store Buffer，约 15~30 周期） |
-| **ARM64 (AArch64)** | Weak（弱内存序） | Load-Load / Load-Store / Store-Store / Store-Load 全部允许 | `ldar`（Load-Acquire） / `stlr`（Store-Release）         | `stlr` + `dmb ish` 全内存屏障                                |
+| **ARM64 (AArch64)** | Weak（弱内存序） | Load-Load / Load-Store / Store-Store / Store-Load 全部允许 | `ldar`（Load-Acquire） / `stlr`（Store-Release）         | `seq_cst` Store 仅需 `stlr`；独立全栅栏编译为 `dmb ish`      |
 
 ---
 
@@ -125,10 +125,10 @@ bool ok = atomic_compare_exchange_strong_explicit(
 
 ### 2.3 `compare_exchange_weak` vs `compare_exchange_strong`
 
-- **`weak`**：允许在 `*obj == expected` 时仍发生 **伪失败（Spurious Failure）**。原因在于 ARM64/RISC-V 的
+- **`weak`**：允许在 `*obj == expected` 时仍发生**伪失败（Spurious Failure）**。原因在于 ARM64/RISC-V 的
   LL/SC（Load-Linked / Store-Conditional，`ldxr`/`stxr`）指令对：只要两次指令间发生中断或同缓存行其他访问，硬件就会让 `stxr`
   失败。在 `while (!cas_weak(...))` **重试循环**中优先使用 `weak`（避免处理器额外生成内层重试循环）。
-- **`strong`**：保证仅当 `*obj != expected` 时才返回 `false`，绝无伪失败。在 **单次判定分支**中必须使用 `strong`（例如
+- **`strong`**：保证仅当 `*obj != expected` 时才返回 `false`，绝无伪失败。在**单次判定分支**中必须使用 `strong`（例如
   `lab05_threadpool` 的 Chase-Lev `pop_bottom` 最后元素争夺与 `steal_top` 的一次窃取尝试）。
 
 ---
@@ -138,7 +138,7 @@ bool ok = atomic_compare_exchange_strong_explicit(
 | 内存序常量             | 语义强度  | 保证内容与典型用途                                                                                                                                                  |
 |:-----------------------|:---------:|:--------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `memory_order_relaxed` |   最弱    | 仅保证单变量自身的原子性与修改顺序一致，**无跨变量同步约束**。适用于统计计数、进度指标。                                                                            |
-| `memory_order_consume` |  依赖序   | 仅对数据依赖链（如通过原子指针解引用成员）建立排序；现代编译器普遍将其提升等价于 `acquire`，工程中直接使用 `acquire`。                                              |
+| `memory_order_consume` |  依赖序   | 仅对数据依赖链（如通过原子指针解引用成员）建立排序。**在 ISO C23 中仍保留且未被弃用**，但现代编译器普遍将其提升等价于 `acquire`，工程中直接使用 `acquire`。         |
 | `memory_order_acquire` |  获取序   | 用于**读操作**（Load / RMW）。保证本操作之后的任何内存读写都不得重排到本操作之前。与 `release` 配对建立跨线程可见性。                                               |
 | `memory_order_release` |  释放序   | 用于**写操作**（Store / RMW）。保证本操作之前的任何内存读写都不得重排到本操作之后。用于“发布”共享数据。                                                             |
 | `memory_order_acq_rel` | 获取+释放 | 用于 **RMW 操作**（CAS / `fetch_sub` 等）。读取阶段具备 `acquire`，写入阶段具备 `release`。典型应用：引用计数递减（`craft_future_release`）。                       |
@@ -146,7 +146,7 @@ bool ok = atomic_compare_exchange_strong_explicit(
 
 ### 3.1 Acquire-Release 同步与 Happens-Before 传递证明
 
-这是无锁并发编程中最常用的黄金模式—— **消息发布（Message Passing）**：
+这是无锁并发编程中最常用的黄金模式——**消息发布（Message Passing）**：
 
 ```
         Producer Thread (Core 0)                      Consumer Thread (Core 1)
@@ -171,6 +171,51 @@ bool ok = atomic_compare_exchange_strong_explicit(
 3. 线程 1 内：`4` *sequenced-before* `5, 6`。
 4. 由传递性得出：`1, 2` **happens-before** `5, 6`！因此 `payload.x` 与 `payload.y` 即使是非原子普通变量，在消费者读取时也
    **100% 可见且绝无数据竞争**！
+
+### 3.2 过渡微练习：SPSC Acquire-Release 无锁环形队列（衔接第 19 周 Chase-Lev）
+
+在直接挑战 Chase-Lev 双端队列的 `seq_cst` 全栅栏之前，先用最小 **单生产者单消费者（SPSC）** 环形队列巩固 Acquire-Release
+配对：
+
+```c
+#include <stdatomic.h>
+#include <stddef.h>
+#include <stdint.h>
+
+static constexpr size_t SPSC_CAP = 1'024U;
+static constexpr size_t SPSC_MASK = SPSC_CAP - 1U;
+
+typedef struct {
+    alignas(64) _Atomic size_t head; // 仅消费者推进
+    alignas(64) _Atomic size_t tail; // 仅生产者推进
+    alignas(64) uint64_t buf[SPSC_CAP];
+} spsc_ring_t;
+
+[[nodiscard]] static bool spsc_push(spsc_ring_t *r, uint64_t val) {
+    auto tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
+    auto head = atomic_load_explicit(&r->head, memory_order_acquire); // 同步自消费者释放槽位
+    if (tail - head >= SPSC_CAP) return false;
+    r->buf[tail & SPSC_MASK] = val;
+    atomic_store_explicit(&r->tail, tail + 1U, memory_order_release); // 发布载荷写
+    return true;
+}
+
+[[nodiscard]] static bool spsc_pop(spsc_ring_t *r, uint64_t *out) {
+    auto head = atomic_load_explicit(&r->head, memory_order_relaxed);
+    auto tail = atomic_load_explicit(&r->tail, memory_order_acquire); // 同步自生产者发布载荷
+    if (head == tail) return false;
+    *out = r->buf[head & SPSC_MASK];
+    atomic_store_explicit(&r->head, head + 1U, memory_order_release); // 释放槽位供下轮覆盖
+    return true;
+}
+```
+
+**动手验证任务**：编写 2 线程测试（1 生产 + 1 消费传递 `1'000'000` 个递增整数），分别在以下两种条件下用
+`gcc-14 -std=c23 -O1 -g -fsanitize=thread -pthread` 运行并对比：
+
+1. 保持上述 `acquire`/`release` 配对：验证 TSan **0 告警**、序列严格递增且无丢失。
+2. 将 `spsc_push` 的 `tail` 存储与 `spsc_pop` 的 `tail` 读取暂时改为 `memory_order_relaxed`：观察 TSan 立刻捕获 `buf[]`
+   上的数据竞争！（提示：为什么 SPSC 无需 `seq_cst` 而第 19 周的 Chase-Lev 却需要？因为 SPSC 两端绝不争夺同一个元素槽位。）
 
 > **为什么 `craft_future_release()` 必须用 `memory_order_acq_rel`？**
 > 线程 A 使用完 `future` 执行 `fetch_sub(1, acq_rel)`（返回 2），随后线程 B 执行 `fetch_sub(1, acq_rel)`（返回 1，触发
@@ -202,7 +247,7 @@ static void lf_stack_push(_Atomic(lf_node_t *) *head, lf_node_t *node) {
 
 ### 4.2 致命陷阱：ABA 问题时序图
 
-CAS 仅比较“ **当前值是否仍等于旧值**”，却无法感知“ **中间是否经历过 A -> B -> A 的篡改**”。在无锁栈 `pop()` 中这会导致链表断裂或
+CAS 仅比较“**当前值是否仍等于旧值**”，却无法感知“**中间是否经历过 A -> B -> A 的篡改**”。在无锁栈 `pop()` 中这会导致链表断裂或
 Use-After-Free：
 
 ```
@@ -220,8 +265,8 @@ Use-After-Free：
 
 1. **带版本号的标签指针（Tagged Pointer / Double-Width CAS）**：
    将指针与单调递增的 64 位版本号 `tag` 打包成 128 位结构体（x86-64 利用 `cmpxchg16b`，或在 64 位虚拟地址仅使用 48
-   位有效位的平台上将高 16 位作短版本号），每次修改指针必定令 `tag += 1`。即便地址 `A` 被复用，`(A, tag=1) != (A, tag=3)`
-   ，CAS 立刻失败！
+   位有效位的平台上将高 16 位作短版本号），每次修改指针必定令 `tag += 1`。即便地址 `A` 被复用，`(A, tag=1) != (A, tag=3)`，
+   CAS 立刻失败！
 2. **安全内存回收（Epoch-Based Reclamation, EBR / Hazard Pointers）**：
    线程访问无锁数据结构前先宣告进入当前全局纪元 `epoch = E`，节点被逻辑摘除后不立即 `free()`，而是放入待回收延迟队列；直到所有活跃线程均推进至超过
    `E` 的纪元后，才批量安全释放内存——彻底杜绝节点在被其他线程持读期间被复用，同时解决了 ABA 与 Use-After-Free 两大难题！

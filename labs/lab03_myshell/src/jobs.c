@@ -41,7 +41,7 @@ void job_table_init(job_table_t* table)
                           enum JobState initial_state,
                           const char* command)
 {
-    if (table == nullptr || pgid <= 0)
+    if (table == nullptr || pgid <= 0 || proc_count == 0)
     {
         return -1;
     }
@@ -84,12 +84,14 @@ void job_table_init(job_table_t* table)
         }
         slot->proc_count = limit;
         slot->alive_count = alive;
+        slot->last_pid = (limit > 0) ? pids[limit - 1] : 0;
     }
     else
     {
         slot->pids[0] = pgid;
         slot->proc_count = 1;
         slot->alive_count = 1;
+        slot->last_pid = pgid;
     }
 
     (void)snprintf(slot->command, sizeof(slot->command), "%s",
@@ -281,6 +283,14 @@ size_t reap_zombies(job_table_t* table, bool notify_user)
                 if (job->pids[j] == pid)
                 {
                     job->pids[j] = 0;
+                    if (job->proc_stopped[j])
+                    {
+                        job->proc_stopped[j] = false;
+                        if (job->stopped_count > 0)
+                        {
+                            job->stopped_count--;
+                        }
+                    }
                     if (job->alive_count > 0)
                     {
                         job->alive_count--;
@@ -288,13 +298,16 @@ size_t reap_zombies(job_table_t* table, bool notify_user)
                     break;
                 }
             }
-            if (WIFEXITED(status))
+            if (pid == job->last_pid)
             {
-                job->exit_code = WEXITSTATUS(status);
-            }
-            else
-            {
-                job->exit_code = SHELL_EXIT_SIGNAL_BASE + WTERMSIG(status);
+                if (WIFEXITED(status))
+                {
+                    job->exit_code = WEXITSTATUS(status);
+                }
+                else
+                {
+                    job->exit_code = SHELL_EXIT_SIGNAL_BASE + WTERMSIG(status);
+                }
             }
             if (job->alive_count == 0)
             {
@@ -304,6 +317,15 @@ size_t reap_zombies(job_table_t* table, bool notify_user)
         }
         else if (WIFSTOPPED(status))
         {
+            for (size_t j = 0; j < job->proc_count; ++j)
+            {
+                if (job->pids[j] == pid && !job->proc_stopped[j])
+                {
+                    job->proc_stopped[j] = true;
+                    job->stopped_count++;
+                    break;
+                }
+            }
             if (job->state != JOB_STOPPED)
             {
                 job->state = JOB_STOPPED;
@@ -312,6 +334,18 @@ size_t reap_zombies(job_table_t* table, bool notify_user)
         }
         else if (WIFCONTINUED(status))
         {
+            for (size_t j = 0; j < job->proc_count; ++j)
+            {
+                if (job->pids[j] == pid && job->proc_stopped[j])
+                {
+                    job->proc_stopped[j] = false;
+                    if (job->stopped_count > 0)
+                    {
+                        job->stopped_count--;
+                    }
+                    break;
+                }
+            }
             if (job->state != JOB_RUNNING)
             {
                 job->state = JOB_RUNNING;

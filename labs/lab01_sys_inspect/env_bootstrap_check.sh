@@ -9,14 +9,24 @@
 
 set -euo pipefail
 
-# 终端彩色输出定义
-readonly C_RESET="\033[0m"
-readonly C_RED="\033[31m"
-readonly C_GREEN="\033[32m"
-readonly C_YELLOW="\033[33m"
-readonly C_BLUE="\033[34m"
-readonly C_CYAN="\033[36m"
-readonly C_BOLD="\033[1m"
+# 终端彩色输出定义（仅在 stdout 为交互式终端时启用 ANSI 颜色）
+if [[ -t 1 ]]; then
+    readonly C_RESET="\033[0m"
+    readonly C_RED="\033[31m"
+    readonly C_GREEN="\033[32m"
+    readonly C_YELLOW="\033[33m"
+    readonly C_BLUE="\033[34m"
+    readonly C_CYAN="\033[36m"
+    readonly C_BOLD="\033[1m"
+else
+    readonly C_RESET=""
+    readonly C_RED=""
+    readonly C_GREEN=""
+    readonly C_YELLOW=""
+    readonly C_BLUE=""
+    readonly C_CYAN=""
+    readonly C_BOLD=""
+fi
 
 readonly MIN_CMAKE_VERSION="3.25.0"
 
@@ -31,7 +41,11 @@ cleanup() {
         rm -rf "${WORK_TMP_DIR}"
     fi
 }
-trap cleanup EXIT INT TERM
+on_sigint() { exit 130; }
+on_sigterm() { exit 143; }
+trap cleanup EXIT
+trap on_sigint INT
+trap on_sigterm TERM
 
 print_header() {
     echo -e "\n${C_CYAN}${C_BOLD}=== $* ===${C_RESET}"
@@ -63,22 +77,57 @@ add_missing_pkg() {
     MISSING_PKGS+=("${pkg}")
 }
 
-# 版本比较: version_ge "3.28.3" "3.25.0" -> 0 (true)
+# 版本比较: version_ge "3.28.3" "3.25.0" -> 0 (true), version_ge "3.25" "3.25.0" -> 0
 version_ge() {
     local current="$1"
     local required="$2"
-    [[ "$(printf '%s\n%s\n' "${required}" "${current}" | sort -V | head -n 1)" == "${required}" ]]
+    local IFS='.'
+    local -a cur_parts=() req_parts=()
+    read -r -a cur_parts <<< "${current}"
+    read -r -a req_parts <<< "${required}"
+
+    local max_len="${#cur_parts[@]}"
+    if [[ "${#req_parts[@]}" -gt "${max_len}" ]]; then
+        max_len="${#req_parts[@]}"
+    fi
+
+    local i cur_val req_val
+    for (( i = 0; i < max_len; ++i )); do
+        cur_val="${cur_parts[i]:-0}"
+        req_val="${req_parts[i]:-0}"
+        cur_val="${cur_val%%[^0-9]*}"
+        req_val="${req_val%%[^0-9]*}"
+        cur_val="${cur_val:-0}"
+        req_val="${req_val:-0}"
+        if (( 10#${cur_val} > 10#${req_val} )); then
+            return 0
+        elif (( 10#${cur_val} < 10#${req_val} )); then
+            return 1
+        fi
+    done
+    return 0
 }
 
 check_os_and_kernel() {
     print_header "1. 操作系统、内核与文件系统环境"
 
-    local kernel_ver os_name arch
+    local kernel_ver arch os_name=""
     kernel_ver="$(uname -r)"
     arch="$(uname -m)"
     if [[ -r /etc/os-release ]]; then
-        os_name="$(grep -m 1 '^PRETTY_NAME=' /etc/os-release | cut -d= -f2- | tr -d '"')"
-    else
+        os_name="$(awk -v sq="'" '
+            /^PRETTY_NAME=/ {
+                v = substr($0, 13)
+                n = length(v)
+                if (n >= 2 && ((substr(v, 1, 1) == "\"" && substr(v, n, 1) == "\"") || (substr(v, 1, 1) == sq && substr(v, n, 1) == sq))) {
+                    v = substr(v, 2, n - 2)
+                }
+                print v
+                exit
+            }
+        ' /etc/os-release)"
+    fi
+    if [[ -z "${os_name}" ]]; then
         os_name="$(uname -s)"
     fi
 
@@ -95,26 +144,41 @@ check_os_and_kernel() {
         mark_pass "运行环境: 原生 Linux 内核"
     fi
 
-    # 检查当前工作目录是否位于 Windows 9P 挂载盘 (/mnt/c 等)
+    # 检查当前工作目录是否位于 Windows 9P 挂载盘 (/mnt/c 或 /mnt/c/... 等)
     local cur_dir
     cur_dir="$(pwd)"
-    if [[ "${cur_dir}" == /mnt/[a-zA-Z]/* ]]; then
+    if [[ "${cur_dir}" == /mnt/[a-zA-Z] || "${cur_dir}" == /mnt/[a-zA-Z]/* ]]; then
         mark_warn "当前目录位于 ${cur_dir} (跨文件系统挂载)，强烈建议将代码置于 /home/ 下以避免 I/O 性能瓶颈"
     else
         mark_pass "源码路径位于原生 Linux 文件系统: ${cur_dir}"
     fi
 }
 
+extract_compiler_version() {
+    local cc_bin="$1"
+    local ver=""
+    ver="$("${cc_bin}" -dumpfullversion -dumpversion 2>/dev/null || true)"
+    if [[ -z "${ver}" ]]; then
+        ver="$("${cc_bin}" --version 2>/dev/null | awk '!found && match($0, /[0-9]+\.[0-9]+(\.[0-9]+)?/) { print substr($0, RSTART, RLENGTH); found=1 }' || true)"
+    fi
+    printf '%s' "${ver}"
+}
+
 # 对指定编译器执行真实 C23 语法编译与运行冒烟测试
 # 参数 $3: "required" 表示失败记 FAIL，"optional" 表示失败记 WARN
+# 参数 $4: 已知编译器版本（可选，用于准确区分版本过低与编译异常）
+# 参数 $5: 最低要求版本（可选）
 test_c23_compiler() {
     local cc_bin="$1"
     local label="$2"
     local severity="${3:-required}"
+    local cc_ver="${4:-}"
+    local min_ver="${5:-}"
     local c_file="${WORK_TMP_DIR}/c23_probe.c"
     local out_bin="${WORK_TMP_DIR}/c23_probe_${label}"
 
     cat <<'EOF' > "${c_file}"
+#include <stdckdint.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -123,19 +187,38 @@ enum ProbeErr : uint8_t {
     PROBE_FAIL = 1,
 };
 
-static constexpr int LIMIT = 1'000;
+struct AlignedProbe {
+    alignas(16) int value;
+};
 
-[[nodiscard]] static enum ProbeErr probe_fn(int value) {
+static constexpr int LIMIT = 1'000;
+thread_local int tls_slot = 0;
+
+[[nodiscard]] static enum ProbeErr probe_fn(int value, [[maybe_unused]] int unused_arg) {
     auto zero = 0;
-    return (value >= zero && value <= LIMIT) ? PROBE_OK : PROBE_FAIL;
+    bool ok = false;
+    switch (value) {
+    case 5:
+        [[fallthrough]];
+    default:
+        ok = (value >= zero && value <= LIMIT);
+        break;
+    }
+    return ok ? PROBE_OK : PROBE_FAIL;
 }
 
 int main() {
+    constexpr int STEP = 2;
+    alignas(16) struct AlignedProbe aligned = { .value = STEP };
     auto p = nullptr;
     int arr[4] = {};
+    int sum = 0;
     static_assert(sizeof(enum ProbeErr) == 1);
+    static_assert(alignof(struct AlignedProbe) >= 16);
     typeof(arr[0]) v = 0b0000'0101;
-    if (p != nullptr || probe_fn(v) != PROBE_OK) {
+    bool overflow = ckd_add(&sum, v, aligned.value);
+    tls_slot = sum;
+    if (p != nullptr || overflow || tls_slot != 7 || probe_fn(v, 0) != PROBE_OK) {
         return 1;
     }
     return 0;
@@ -157,7 +240,11 @@ EOF
         local first_err
         first_err="$(head -n 2 "${err_log}" | tr '\n' ' ')"
         if [[ "${severity}" == "optional" ]]; then
-            mark_warn "${label} (${cc_bin}): 尚未支持全部 C23 特性 (需 Clang 19+ 才完整支持 constexpr；建议安装 clang-19)"
+            if [[ -n "${min_ver}" ]] && { [[ -z "${cc_ver}" ]] || ! version_ge "${cc_ver}" "${min_ver}"; }; then
+                mark_warn "${label} (${cc_bin}): 版本 ${cc_ver:-未知} 低于 ${label} ${min_ver}，尚未完整支持 C23 特性（建议安装 clang-19）"
+            else
+                mark_warn "${label} (${cc_bin}): C23 探针编译失败 (${first_err})"
+            fi
         else
             mark_fail "${label} (${cc_bin}): 不支持完整 -std=c23 严格编译 (${first_err})"
         fi
@@ -166,52 +253,60 @@ EOF
 }
 
 check_compilers() {
-    print_header "2. Modern C23 编译器检测 (GCC 13/14 & Clang 19+)"
+    print_header "2. Modern C23 编译器检测 (GCC 14+ & Clang 19+)"
 
     local c23_ready=0
     local found_gcc=""
     local found_clang=""
 
-    if command -v gcc-14 >/dev/null 2>&1; then
+    if command -v gcc-15 >/dev/null 2>&1; then
+        found_gcc="gcc-15"
+    elif command -v gcc-14 >/dev/null 2>&1; then
         found_gcc="gcc-14"
     elif command -v gcc >/dev/null 2>&1; then
         found_gcc="gcc"
     fi
 
-    if command -v clang-20 >/dev/null 2>&1; then
+    if command -v clang-21 >/dev/null 2>&1; then
+        found_clang="clang-21"
+    elif command -v clang-20 >/dev/null 2>&1; then
         found_clang="clang-20"
     elif command -v clang-19 >/dev/null 2>&1; then
         found_clang="clang-19"
-    elif command -v clang-18 >/dev/null 2>&1; then
-        found_clang="clang-18"
     elif command -v clang >/dev/null 2>&1; then
         found_clang="clang"
+    elif command -v clang-18 >/dev/null 2>&1; then
+        found_clang="clang-18"
     fi
 
     if [[ -n "${found_gcc}" ]]; then
-        if test_c23_compiler "${found_gcc}" "GCC" "required"; then
+        local gcc_ver
+        gcc_ver="$(extract_compiler_version "${found_gcc}")"
+        if test_c23_compiler "${found_gcc}" "GCC" "required" "${gcc_ver}" "14.0.0"; then
             c23_ready=1
-        else
+        elif [[ -z "${gcc_ver}" ]] || ! version_ge "${gcc_ver}" "14.0.0"; then
             add_missing_pkg "gcc-14"
         fi
     else
-        mark_fail "未找到 gcc / gcc-14 编译器"
+        mark_fail "未找到 gcc / gcc-14+ 编译器"
         add_missing_pkg "build-essential"
         add_missing_pkg "gcc-14"
     fi
 
     if [[ -n "${found_clang}" ]]; then
         local clang_sev="required"
+        local clang_ver
+        clang_ver="$(extract_compiler_version "${found_clang}")"
         if [[ "${c23_ready}" -eq 1 ]]; then
             clang_sev="optional"
         fi
-        if test_c23_compiler "${found_clang}" "Clang" "${clang_sev}"; then
+        if test_c23_compiler "${found_clang}" "Clang" "${clang_sev}" "${clang_ver}" "19.0.0"; then
             c23_ready=1
-        else
+        elif [[ -z "${clang_ver}" ]] || ! version_ge "${clang_ver}" "19.0.0"; then
             add_missing_pkg "clang-19"
         fi
     else
-        mark_warn "未安装 clang-19（用于双编译器交叉验证；GCC 13/14 已提供基础 C23 支持）"
+        mark_warn "未安装 clang-19（用于双编译器交叉验证；GCC 14+ 已提供完整 C23 支持）"
         add_missing_pkg "clang-19"
     fi
 
@@ -277,7 +372,9 @@ check_debug_and_workflow_tools() {
     fi
 
     local found_tidy=""
-    if command -v clang-tidy-20 >/dev/null 2>&1; then
+    if command -v clang-tidy-21 >/dev/null 2>&1; then
+        found_tidy="clang-tidy-21"
+    elif command -v clang-tidy-20 >/dev/null 2>&1; then
         found_tidy="clang-tidy-20"
     elif command -v clang-tidy-19 >/dev/null 2>&1; then
         found_tidy="clang-tidy-19"

@@ -5,7 +5,7 @@
 #include "event_loop.h"
 
 #include <errno.h>
-#include <signal.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/timerfd.h>
@@ -18,6 +18,7 @@ static constexpr long NS_PER_MS = 1'000'000L;
 static constexpr uint32_t MS_PER_SEC = 1'000u;
 
 static_assert(EL_MAX_FD_SLOTS >= EL_INIT_FD_CAP);
+static_assert(ATOMIC_BOOL_LOCK_FREE == 2);
 
 typedef struct el_fd_slot
 {
@@ -32,7 +33,7 @@ struct event_loop
 {
     int epoll_fd;
     int timer_fd;
-    volatile sig_atomic_t running;
+    _Atomic bool stop_requested;
     el_fd_slot_t* slots;
     size_t slot_cap;
     struct epoll_event* events;
@@ -143,6 +144,7 @@ event_loop_t* el_create()
 
     loop->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
     loop->timer_fd = -1;
+    atomic_init(&loop->stop_requested, false);
     if (loop->epoll_fd < 0)
     {
         free(loop);
@@ -315,8 +317,7 @@ int el_run(event_loop_t* loop)
         return -1;
     }
 
-    loop->running = 1;
-    while (loop->running)
+    while (!atomic_load_explicit(&loop->stop_requested, memory_order_relaxed))
     {
         auto nfds = epoll_wait(loop->epoll_fd, loop->events, EL_MAX_EVENTS, EL_WAIT_TIMEOUT_MS);
         if (nfds < 0)
@@ -325,11 +326,13 @@ int el_run(event_loop_t* loop)
             {
                 continue;
             }
-            loop->running = 0;
+            atomic_store_explicit(&loop->stop_requested, true, memory_order_relaxed);
             return -1;
         }
 
-        for (int i = 0; i < nfds && loop->running; ++i)
+        for (int i = 0;
+             i < nfds && !atomic_load_explicit(&loop->stop_requested, memory_order_relaxed);
+             ++i)
         {
             auto packed = loop->events[i].data.u64;
             auto fd = unpack_fd(packed);
@@ -357,7 +360,7 @@ void el_stop(event_loop_t* loop)
 {
     if (loop != nullptr)
     {
-        loop->running = 0;
+        atomic_store_explicit(&loop->stop_requested, true, memory_order_relaxed);
     }
 }
 

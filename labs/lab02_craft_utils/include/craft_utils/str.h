@@ -14,8 +14,10 @@ typedef struct
     size_t cap;
 } craft_str_t;
 
+/* Initialize an uninitialized craft_str_t (call craft_str_free first if already owning storage). */
 [[nodiscard]] enum CraftErr craft_str_init(craft_str_t* s, size_t init_cap);
 
+/* Initialize an uninitialized craft_str_t from a NUL-terminated C string. */
 [[nodiscard]] enum CraftErr craft_str_from_cstr(craft_str_t* s, const char* cstr);
 
 [[nodiscard]] enum CraftErr craft_str_reserve(craft_str_t* s, size_t min_len);

@@ -6,11 +6,13 @@
 
 #include <inttypes.h>
 #include <limits.h>
+#include <stdckdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 constexpr size_t KV_RESP_BUF_MIN_CAP = 256U;
+constexpr size_t KV_RESP_BUF_COMPACT_MIN = 4'096U;
 constexpr size_t KV_RESP_HEADER_MAX_LINE = 64U;
 constexpr unsigned KV_RESP_MAX_NESTING = 16U;
 
@@ -43,6 +45,7 @@ void kv_buf_clear(kv_buf_t* buf)
     {
         return;
     }
+    buf->read_pos = 0U;
     buf->len = 0U;
     if (buf->data != nullptr)
     {
@@ -61,10 +64,14 @@ void kv_buf_consume(kv_buf_t* buf, size_t n)
         kv_buf_clear(buf);
         return;
     }
-    auto remaining = buf->len - n;
-    memmove(buf->data, buf->data + n, remaining);
-    buf->len = remaining;
-    buf->data[buf->len] = '\0';
+    buf->read_pos += n;
+    buf->len -= n;
+    if (buf->read_pos >= KV_RESP_BUF_COMPACT_MIN && buf->read_pos >= buf->cap / 2U)
+    {
+        memmove(buf->data, buf->data + buf->read_pos, buf->len);
+        buf->read_pos = 0U;
+        buf->data[buf->len] = '\0';
+    }
 }
 
 enum KvStatus kv_buf_reserve(kv_buf_t* buf, size_t extra)
@@ -73,14 +80,35 @@ enum KvStatus kv_buf_reserve(kv_buf_t* buf, size_t extra)
     {
         return KV_ERR_INVALID;
     }
-    if (extra > SIZE_MAX - buf->len - 1U)
+    if (buf->len >= SIZE_MAX || extra > SIZE_MAX - buf->len - 1U)
     {
         return KV_ERR_OOM;
     }
     auto needed = buf->len + extra + 1U;
-    if (needed <= buf->cap)
+    if (buf->cap > 0U && buf->read_pos + buf->len <= buf->cap)
     {
-        return KV_OK;
+        auto tail_free = buf->cap - (buf->read_pos + buf->len);
+        if (extra + 1U <= tail_free)
+        {
+            return KV_OK;
+        }
+        if (needed <= buf->cap)
+        {
+            if (buf->read_pos > 0U)
+            {
+                memmove(buf->data, buf->data + buf->read_pos, buf->len);
+                buf->read_pos = 0U;
+                buf->data[buf->len] = '\0';
+            }
+            return KV_OK;
+        }
+    }
+
+    if (buf->read_pos > 0U && buf->data != nullptr)
+    {
+        memmove(buf->data, buf->data + buf->read_pos, buf->len);
+        buf->read_pos = 0U;
+        buf->data[buf->len] = '\0';
     }
 
     auto new_cap = buf->cap > 0U ? buf->cap : KV_RESP_BUF_MIN_CAP;
@@ -115,12 +143,14 @@ enum KvStatus kv_buf_append(kv_buf_t* buf, const void* src, size_t n)
     {
         return rc;
     }
+    auto write_off = buf->read_pos + buf->len;
     if (n > 0U)
     {
-        memcpy(buf->data + buf->len, src, n);
+        memcpy(buf->data + write_off, src, n);
         buf->len += n;
+        write_off += n;
     }
-    buf->data[buf->len] = '\0';
+    buf->data[write_off] = '\0';
     return KV_OK;
 }
 
@@ -151,6 +181,7 @@ void kv_resp_cmd_free(kv_resp_cmd_t* cmd)
         return;
     }
     free(cmd->argv);
+    kv_buf_free(&cmd->scratch);
     *cmd = (kv_resp_cmd_t)
     {
     };
@@ -165,9 +196,19 @@ void kv_resp_cmd_free(kv_resp_cmd_t* cmd)
     auto new_cap = cmd->cap > 0U ? cmd->cap : 8U;
     while (new_cap < needed)
     {
+        if (new_cap > SIZE_MAX / 2U)
+        {
+            new_cap = needed;
+            break;
+        }
         new_cap *= 2U;
     }
-    kv_slice_t* grown = realloc(cmd->argv, new_cap * sizeof(kv_slice_t));
+    size_t alloc_bytes = 0U;
+    if (ckd_mul(&alloc_bytes, new_cap, sizeof(kv_slice_t)))
+    {
+        return false;
+    }
+    kv_slice_t* grown = realloc(cmd->argv, alloc_bytes);
     if (grown == nullptr)
     {
         return false;
@@ -218,10 +259,6 @@ void kv_resp_cmd_free(kv_resp_cmd_t* cmd)
     if (s[0] == '-')
     {
         neg = true;
-        i = 1U;
-    }
-    else if (s[0] == '+')
-    {
         i = 1U;
     }
     if (i >= len)
@@ -376,20 +413,87 @@ void kv_resp_cmd_free(kv_resp_cmd_t* cmd)
         {
             pos++;
             auto start = pos;
+            bool has_escape = false;
             while (pos < line_end && buf[pos] != '"')
             {
+                if (buf[pos] == '\\')
+                {
+                    has_escape = true;
+                    if (pos + 1U >= line_end)
+                    {
+                        return KV_RESP_ERROR;
+                    }
+                    pos += 2U;
+                    continue;
+                }
                 pos++;
             }
-            if (pos >= line_end)
+            if (pos >= line_end || buf[pos] != '"')
             {
                 return KV_RESP_ERROR;
             }
-            out->argv[argc++] = (kv_slice_t)
-            {
-                .data = buf + start,
-                .len = pos - start,
-            };
+            auto close_pos = pos;
             pos++;
+            // Closing quote must be followed by whitespace or end-of-line.
+            if (pos < line_end && buf[pos] != ' ' && buf[pos] != '\t')
+            {
+                return KV_RESP_ERROR;
+            }
+            if (!has_escape)
+            {
+                out->argv[argc++] = (kv_slice_t)
+                {
+                    .data = buf + start,
+                    .len = close_pos - start,
+                };
+            }
+            else
+            {
+                if (out->scratch.len == 0U && kv_buf_reserve(&out->scratch, line_end) != KV_OK)
+                {
+                    return KV_RESP_ERROR;
+                }
+                auto arg_off = out->scratch.read_pos + out->scratch.len;
+                size_t arg_len = 0U;
+                for (size_t q = start; q < close_pos; ++q)
+                {
+                    char ch = buf[q];
+                    if (ch == '\\')
+                    {
+                        char esc = buf[++q];
+                        switch (esc)
+                        {
+                        case '"':
+                            ch = '"';
+                            break;
+                        case '\\':
+                            ch = '\\';
+                            break;
+                        case 'n':
+                            ch = '\n';
+                            break;
+                        case 'r':
+                            ch = '\r';
+                            break;
+                        case 't':
+                            ch = '\t';
+                            break;
+                        default:
+                            ch = esc;
+                            break;
+                        }
+                    }
+                    out->scratch.data[arg_off + arg_len] = ch;
+                    arg_len++;
+                }
+                out->scratch.len += arg_len;
+                out->scratch.data[arg_off + arg_len] = '\0';
+                out->argv[argc++] = (kv_slice_t)
+                {
+                    .data = out->scratch.data + arg_off,
+                    .len = arg_len,
+                };
+            }
         }
         else
         {
@@ -419,6 +523,7 @@ enum KvRespStatus kv_resp_parse_command(const char* buf, size_t len, kv_resp_cmd
     }
     out->argc = 0U;
     out->consumed = 0U;
+    kv_buf_clear(&out->scratch);
     if (len == 0U)
     {
         return KV_RESP_INCOMPLETE;
@@ -456,17 +561,30 @@ enum KvStatus kv_resp_write_error(kv_buf_t* out, const char* err)
     {
         return KV_ERR_INVALID;
     }
-    auto rc = kv_buf_append(out, "-", 1U);
+    auto err_len = strlen(err);
+    if (err_len > SIZE_MAX - 3U)
+    {
+        return KV_ERR_OOM;
+    }
+    // Reserve upfront so OOM cannot leave a partial error frame.
+    auto rc = kv_buf_reserve(out, 1U + err_len + 2U);
     if (rc != KV_OK)
     {
         return rc;
     }
-    rc = kv_buf_append_str(out, err);
-    if (rc != KV_OK)
+    auto dst = out->data + out->read_pos + out->len;
+    dst[0] = '-';
+    for (size_t i = 0; i < err_len; ++i)
     {
-        return rc;
+        auto ch = err[i];
+        // Prevent RESP2 CRLF frame injection inside error messages.
+        dst[1U + i] = (char)((ch == '\r' || ch == '\n' || ch == '\0') ? ' ' : ch);
     }
-    return kv_buf_append(out, "\r\n", 2U);
+    dst[1U + err_len] = '\r';
+    dst[2U + err_len] = '\n';
+    dst[3U + err_len] = '\0';
+    out->len += 1U + err_len + 2U;
+    return KV_OK;
 }
 
 enum KvStatus kv_resp_write_int(kv_buf_t* out, int64_t val)
@@ -576,14 +694,34 @@ enum KvStatus kv_resp_encode_argv(kv_buf_t* out, const kv_slice_t* argv, size_t 
     }
 
     auto type = buf[*pos];
+    size_t max_line = 0U;
+    switch (type)
+    {
+    case '+':
+    case '-':
+        max_line = KV_MAX_INLINE_LEN;
+        break;
+    case ':':
+    case '$':
+    case '*':
+        max_line = KV_RESP_HEADER_MAX_LINE;
+        break;
+    default:
+        return KV_RESP_ERROR;
+    }
+
     size_t cr_pos = 0U;
     if (!find_crlf(buf, len, *pos + 1U, &cr_pos))
     {
-        return KV_RESP_INCOMPLETE;
+        return (len - *pos) > max_line ? KV_RESP_ERROR : KV_RESP_INCOMPLETE;
     }
 
     auto payload_start = *pos + 1U;
     auto payload_len = cr_pos - payload_start;
+    if (payload_len > max_line)
+    {
+        return KV_RESP_ERROR;
+    }
     auto next_pos = cr_pos + 2U;
 
     switch (type)
@@ -606,13 +744,20 @@ enum KvStatus kv_resp_encode_argv(kv_buf_t* out, const kv_slice_t* argv, size_t 
         return KV_RESP_OK;
 
     case ':':
-        if (kv_buf_append_str(pretty_out, "(integer) ") != KV_OK
-            || kv_buf_append(pretty_out, buf + payload_start, payload_len) != KV_OK)
         {
-            return KV_RESP_ERROR;
+            int64_t ival = 0;
+            if (!parse_i64_strict(buf + payload_start, payload_len, &ival))
+            {
+                return KV_RESP_ERROR;
+            }
+            if (kv_buf_append_str(pretty_out, "(integer) ") != KV_OK
+                || kv_buf_append(pretty_out, buf + payload_start, payload_len) != KV_OK)
+            {
+                return KV_RESP_ERROR;
+            }
+            *pos = next_pos;
+            return KV_RESP_OK;
         }
-        *pos = next_pos;
-        return KV_RESP_OK;
 
     case '$':
         {
@@ -621,7 +766,11 @@ enum KvStatus kv_resp_encode_argv(kv_buf_t* out, const kv_slice_t* argv, size_t 
             {
                 return KV_RESP_ERROR;
             }
-            if (blen < 0)
+            if (blen < -1)
+            {
+                return KV_RESP_ERROR;
+            }
+            if (blen == -1)
             {
                 if (kv_buf_append_str(pretty_out, "(nil)") != KV_OK)
                 {
@@ -672,7 +821,11 @@ enum KvStatus kv_resp_encode_argv(kv_buf_t* out, const kv_slice_t* argv, size_t 
             {
                 return KV_RESP_ERROR;
             }
-            if (count < 0)
+            if (count < -1)
+            {
+                return KV_RESP_ERROR;
+            }
+            if (count == -1)
             {
                 if (kv_buf_append_str(pretty_out, "(nil)") != KV_OK)
                 {
@@ -691,9 +844,19 @@ enum KvStatus kv_resp_encode_argv(kv_buf_t* out, const kv_slice_t* argv, size_t 
                 return KV_RESP_OK;
             }
 
+            // Every RESP2 element requires at least 3 wire bytes (e.g. "+x\r\n" or ":\r\n").
+            if ((uint64_t)count > (uint64_t)((len - next_pos) / 3U))
+            {
+                return KV_RESP_INCOMPLETE;
+            }
+
             auto cur_pos = next_pos;
             for (int64_t i = 0; i < count; ++i)
             {
+                if ((uint64_t)(count - i) > (uint64_t)((len - cur_pos) / 3U))
+                {
+                    return KV_RESP_INCOMPLETE;
+                }
                 char prefix[32] = {};
                 auto pn = snprintf(prefix, sizeof(prefix), "%" PRId64 ") ", i + 1);
                 if (pn < 0 || (size_t)pn >= sizeof(prefix))

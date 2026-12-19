@@ -26,7 +26,7 @@ static void setup_shell_signals(bool interactive)
     struct sigaction chld_sa = {};
     chld_sa.sa_handler = on_sigchld;
     sigemptyset(&chld_sa.sa_mask);
-    chld_sa.sa_flags = SA_RESTART;
+    chld_sa.sa_flags = 0;
     if (sigaction(SIGCHLD, &chld_sa, nullptr) < 0)
     {
         fprintf(stderr, "myshell: sigaction(SIGCHLD): %s\n", strerror(errno));
@@ -135,6 +135,13 @@ int main()
         {
             fprintf(stderr, "myshell: input line exceeds %zu bytes\n",
                     SHELL_MAX_LINE);
+            ctx.last_exit_code = SHELL_EXIT_SYNTAX_ERR;
+            continue;
+        }
+
+        if (memchr(line, '\0', (size_t)nread) != nullptr)
+        {
+            fprintf(stderr, "myshell: syntax error: embedded NUL byte in input\n");
             ctx.last_exit_code = SHELL_EXIT_SYNTAX_ERR;
             continue;
         }

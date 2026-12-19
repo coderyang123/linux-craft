@@ -17,7 +17,7 @@ static constexpr uint64_t NS_PER_SEC = 1'000'000'000ULL;
 [[nodiscard]] static uint64_t current_realtime_ns()
 {
     struct timespec ts = {};
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0)
     {
         return 0U;
     }
@@ -62,6 +62,7 @@ void shm_logger_disconnect(shm_logger_t* logger)
     free(logger);
 }
 
+/* Truncates messages >= SHM_LOG_MSG_MAX (256 B) to 255 B + NUL and enqueues. */
 [[nodiscard]] bool shm_logger_write(
     shm_logger_t* logger,
     shm_log_level_t level,
@@ -95,6 +96,7 @@ void shm_logger_disconnect(shm_logger_t* logger)
     return shm_ring_try_push(logger->ring, &entry);
 }
 
+/* Truncates formatted output >= SHM_LOG_MSG_MAX (256 B) to 255 B + NUL. */
 [[nodiscard]] bool shm_logger_logf(
     shm_logger_t* logger,
     shm_log_level_t level,

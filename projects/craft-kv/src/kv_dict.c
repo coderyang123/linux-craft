@@ -4,15 +4,16 @@
 
 #include "kv_dict.h"
 
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <time.h>
+#include <unistd.h>
 
 constexpr size_t KV_DICT_INITIAL_SIZE = 16U;
 constexpr size_t KV_DICT_MAX_EMPTY_FACTOR = 10U;
 constexpr size_t KV_DICT_MAX_EXPIRE_ROUNDS = 16U;
-constexpr uint64_t KV_DICT_FNV_OFFSET_BASIS = 14'695'981'039'346'656'037ULL;
-constexpr uint64_t KV_DICT_FNV_PRIME = 1'099'511'628'211ULL;
 
 int64_t kv_now_ms()
 {
@@ -70,21 +71,110 @@ const char* kv_status_str(enum KvStatus status)
     return x * 0x2545'F491'4F6C'DD1DULL;
 }
 
-[[nodiscard]] static uint64_t dict_hash_bytes(const char* key, size_t len, uint64_t seed)
+[[nodiscard]] static inline uint64_t rotl64(uint64_t x, unsigned b)
 {
-    auto h = KV_DICT_FNV_OFFSET_BASIS ^ seed;
-    auto bytes = (const uint8_t*)key;
-    for (size_t i = 0; i < len; ++i)
+    return (x << b) | (x >> (64U - b));
+}
+
+static inline void sipround(uint64_t* v0, uint64_t* v1, uint64_t* v2, uint64_t* v3)
+{
+    *v0 += *v1;
+    *v1 = rotl64(*v1, 13U);
+    *v1 ^= *v0;
+    *v0 = rotl64(*v0, 32U);
+    *v2 += *v3;
+    *v3 = rotl64(*v3, 16U);
+    *v3 ^= *v2;
+    *v0 += *v3;
+    *v3 = rotl64(*v3, 21U);
+    *v3 ^= *v0;
+    *v2 += *v1;
+    *v1 = rotl64(*v1, 17U);
+    *v1 ^= *v2;
+    *v2 = rotl64(*v2, 32U);
+}
+
+[[nodiscard]] static uint64_t load_u64_le(const uint8_t* p)
+{
+    return ((uint64_t)p[0])
+        | ((uint64_t)p[1] << 8)
+        | ((uint64_t)p[2] << 16)
+        | ((uint64_t)p[3] << 24)
+        | ((uint64_t)p[4] << 32)
+        | ((uint64_t)p[5] << 40)
+        | ((uint64_t)p[6] << 48)
+        | ((uint64_t)p[7] << 56);
+}
+
+// SipHash-2-4 with 128-bit per-dict secret key to defend against HashDoS collisions.
+[[nodiscard]] static uint64_t dict_hash_bytes(
+    const char* key,
+    size_t len,
+    uint64_t k0,
+    uint64_t k1
+)
+{
+    uint64_t v0 = 0x736F'6D65'7073'6575ULL ^ k0;
+    uint64_t v1 = 0x646F'7261'6E64'6F6DULL ^ k1;
+    uint64_t v2 = 0x6C79'6765'6E65'7261ULL ^ k0;
+    uint64_t v3 = 0x7465'6462'7974'6573ULL ^ k1;
+
+    uint64_t b = ((uint64_t)(len & 0xFFU)) << 56;
+    if (len > 0U && key != nullptr)
     {
-        h ^= bytes[i];
-        h *= KV_DICT_FNV_PRIME;
+        auto bytes = (const uint8_t*)key;
+        auto blocks = len / 8U;
+        for (size_t i = 0; i < blocks; ++i)
+        {
+            auto m = load_u64_le(bytes + i * 8U);
+            v3 ^= m;
+            sipround(&v0, &v1, &v2, &v3);
+            sipround(&v0, &v1, &v2, &v3);
+            v0 ^= m;
+        }
+
+        auto tail = bytes + blocks * 8U;
+        auto left = len & 7U;
+        switch (left)
+        {
+        case 7U:
+            b |= ((uint64_t)tail[6]) << 48;
+            [[fallthrough]];
+        case 6U:
+            b |= ((uint64_t)tail[5]) << 40;
+            [[fallthrough]];
+        case 5U:
+            b |= ((uint64_t)tail[4]) << 32;
+            [[fallthrough]];
+        case 4U:
+            b |= ((uint64_t)tail[3]) << 24;
+            [[fallthrough]];
+        case 3U:
+            b |= ((uint64_t)tail[2]) << 16;
+            [[fallthrough]];
+        case 2U:
+            b |= ((uint64_t)tail[1]) << 8;
+            [[fallthrough]];
+        case 1U:
+            b |= ((uint64_t)tail[0]);
+            break;
+        default:
+            break;
+        }
     }
-    h ^= h >> 30;
-    h *= 0xBF58'476D'1CE4'E5B9ULL;
-    h ^= h >> 27;
-    h *= 0x94D0'49BB'1331'11EBULL;
-    h ^= h >> 31;
-    return h;
+
+    v3 ^= b;
+    sipround(&v0, &v1, &v2, &v3);
+    sipround(&v0, &v1, &v2, &v3);
+    v0 ^= b;
+
+    v2 ^= 0xFFU;
+    sipround(&v0, &v1, &v2, &v3);
+    sipround(&v0, &v1, &v2, &v3);
+    sipround(&v0, &v1, &v2, &v3);
+    sipround(&v0, &v1, &v2, &v3);
+
+    return v0 ^ v1 ^ v2 ^ v3;
 }
 
 [[nodiscard]] static bool entry_is_expired(const kv_entry_t* entry, int64_t now_ms)
@@ -134,7 +224,7 @@ static void free_htable(kv_htable_t* ht)
             cur = next;
         }
     }
-    free(ht->buckets);
+    free((void*)ht->buckets);
     *ht = (kv_htable_t)
     {
     };
@@ -142,7 +232,7 @@ static void free_htable(kv_htable_t* ht)
 
 [[nodiscard]] static enum KvStatus alloc_htable(kv_htable_t* ht, size_t size)
 {
-    kv_entry_t** buckets = calloc(size, sizeof(kv_entry_t*));
+    kv_entry_t** buckets = (kv_entry_t**)calloc(size, sizeof(kv_entry_t*));
     if (buckets == nullptr)
     {
         return KV_ERR_OOM;
@@ -197,7 +287,7 @@ static void dict_rehash_step(kv_dict_t* dict, size_t max_buckets)
 
     if (dict->ht[0].used == 0U)
     {
-        free(dict->ht[0].buckets);
+        free((void*)dict->ht[0].buckets);
         dict->ht[0] = dict->ht[1];
         dict->ht[1] = (kv_htable_t)
         {
@@ -325,10 +415,38 @@ enum KvStatus kv_dict_init(kv_dict_t* dict)
     };
     dict->rehash_idx = -1;
 
-    auto seed_in = (uint64_t)kv_monotonic_ms() ^ ((uint64_t)kv_now_ms() << 17)
-             ^ (uint64_t)(uintptr_t)dict;
-    dict->hash_seed = splitmix64(seed_in);
-    dict->rng_state = splitmix64(dict->hash_seed ^ 0xA5A5'5A5A'1234'5678ULL);
+    uint64_t seeds[2] = {};
+    size_t filled = 0U;
+    while (filled < sizeof(seeds))
+    {
+        auto n = getrandom(((uint8_t*)seeds) + filled, sizeof(seeds) - filled, GRND_NONBLOCK);
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            break;
+        }
+        if (n == 0)
+        {
+            break;
+        }
+        filled += (size_t)n;
+    }
+    if (filled < sizeof(seeds))
+    {
+        // Fallback when getrandom() is unavailable or would block early in boot.
+        auto seed_in = (uint64_t)kv_monotonic_ms() ^ ((uint64_t)kv_now_ms() << 17)
+                 ^ (uint64_t)(uintptr_t)dict^ ((uint64_t)(uintptr_t) & seeds << 3)
+            ^ ((uint64_t)getpid() << 32);
+        seeds[0] = splitmix64(seed_in);
+        seeds[1] = splitmix64(seeds[0] ^ 0x9E37'79B9'7F4A'7C15ULL);
+    }
+
+    dict->hash_seed = seeds[0];
+    dict->hash_seed_k1 = seeds[1];
+    dict->rng_state = splitmix64(dict->hash_seed ^ dict->hash_seed_k1 ^ 0xA5A5'5A5A'1234'5678ULL);
     if (dict->rng_state == 0U)
     {
         dict->rng_state = 0xCAFE'BABE'DEAD'BEEFULL;
@@ -369,7 +487,7 @@ enum KvStatus kv_dict_set(
         dict_rehash_step(dict, 1U);
     }
 
-    auto hash = dict_hash_bytes(key, key_len, dict->hash_seed);
+    auto hash = dict_hash_bytes(key, key_len, dict->hash_seed, dict->hash_seed_k1);
     entry_loc_t loc = {};
     if (dict_locate(dict, key, key_len, hash, &loc))
     {
@@ -432,7 +550,7 @@ enum KvStatus kv_dict_get(
         dict_rehash_step(dict, 1U);
     }
 
-    auto hash = dict_hash_bytes(key, key_len, dict->hash_seed);
+    auto hash = dict_hash_bytes(key, key_len, dict->hash_seed, dict->hash_seed_k1);
     entry_loc_t loc = {};
     if (!dict_locate(dict, key, key_len, hash, &loc))
     {
@@ -466,7 +584,7 @@ bool kv_dict_del(kv_dict_t* dict, const char* key, size_t key_len)
         dict_rehash_step(dict, 1U);
     }
 
-    auto hash = dict_hash_bytes(key, key_len, dict->hash_seed);
+    auto hash = dict_hash_bytes(key, key_len, dict->hash_seed, dict->hash_seed_k1);
     entry_loc_t loc = {};
     if (!dict_locate(dict, key, key_len, hash, &loc))
     {
@@ -499,7 +617,7 @@ bool kv_dict_expire(kv_dict_t* dict, const char* key, size_t key_len, int64_t ex
         dict_rehash_step(dict, 1U);
     }
 
-    auto hash = dict_hash_bytes(key, key_len, dict->hash_seed);
+    auto hash = dict_hash_bytes(key, key_len, dict->hash_seed, dict->hash_seed_k1);
     entry_loc_t loc = {};
     if (!dict_locate(dict, key, key_len, hash, &loc))
     {
@@ -530,7 +648,7 @@ int64_t kv_dict_ttl_ms(kv_dict_t* dict, const char* key, size_t key_len)
         dict_rehash_step(dict, 1U);
     }
 
-    auto hash = dict_hash_bytes(key, key_len, dict->hash_seed);
+    auto hash = dict_hash_bytes(key, key_len, dict->hash_seed, dict->hash_seed_k1);
     entry_loc_t loc = {};
     if (!dict_locate(dict, key, key_len, hash, &loc))
     {
@@ -581,27 +699,40 @@ size_t kv_dict_active_expire_cycle(kv_dict_t* dict, size_t max_samples)
         for (size_t probe = 0; probe < max_probes && sampled < max_samples; ++probe)
         {
             kv_htable_t* ht = nullptr;
+            size_t bucket_idx = 0U;
             if (dict->rehash_idx >= 0 && dict->ht[1].used > 0U)
             {
-                if (dict->ht[0].used == 0U || (dict_rng_next(dict) & 1U) != 0U)
+                auto u0 = dict->ht[0].used;
+                auto u1 = dict->ht[1].used;
+                auto start0 = dict->rehash_idx > 0 ? (size_t)dict->rehash_idx : 0U;
+                bool pick_ht0 = (u0 > 0U && start0 < dict->ht[0].size
+                    && (dict_rng_next(dict) % (u0 + u1)) < u0);
+                if (pick_ht0)
                 {
-                    ht = &dict->ht[1];
+                    ht = &dict->ht[0];
+                    bucket_idx = start0 + (size_t)(dict_rng_next(dict) % (ht->size - start0));
                 }
                 else
                 {
-                    ht = &dict->ht[0];
+                    ht = &dict->ht[1];
+                    bucket_idx = (size_t)(dict_rng_next(dict) & ht->mask);
                 }
             }
             else if (dict->ht[0].used > 0U)
             {
                 ht = &dict->ht[0];
+                auto start0 = (dict->rehash_idx > 0) ? (size_t)dict->rehash_idx : 0U;
+                if (start0 >= ht->size)
+                {
+                    break;
+                }
+                bucket_idx = start0 + (size_t)(dict_rng_next(dict) % (ht->size - start0));
             }
             else
             {
                 break;
             }
 
-            auto bucket_idx = (size_t)(dict_rng_next(dict) & ht->mask);
             auto link = &ht->buckets[bucket_idx];
             while (*link != nullptr && sampled < max_samples)
             {

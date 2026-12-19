@@ -1,7 +1,8 @@
 # 阶段三（第七周）：虚拟文件系统（VFS）与底层 POSIX 文件 I/O 深度剖析
 
 > **模块目标**：透彻理解 Linux VFS 三级内核对象映射模型，彻底掌握无缓冲 POSIX 系统调用（`openat`/`read`/`write`/`lseek`/
-> `fstat`）、短读写与 `EINTR` 重试范式、`O_CLOEXEC` 与 `fcntl` 控制、崩溃一致性的原子文件替换协议，以及目录遍历的现代 C23 工程实现。
+> `fstat`）、短读写与 `EINTR` 重试范式、`O_CLOEXEC` 与 `fcntl` 控制、崩溃一致性的原子文件替换协议，以及目录遍历的现代 C23
+> 工程实现。
 
 ---
 
@@ -48,7 +49,7 @@ Linux 实现“一切皆文件”的基石是内核中的 **虚拟文件系统�
 > **关键洞察**：理解这三级映射，你才能瞬间明白为什么：
 > 1. `cmd > out.txt 2>&1` 必须把 `2>&1` 写在 `> out.txt` 之后（让 fd 2 指向 fd 1 刚刚打开的 `struct file`，从而共享偏移量而不互相覆盖）。
 > 2. 删除一个仍被进程打开的日志文件（`rm app.log`）后磁盘空间没有立即释放：目录项（dentry）解绑使 `i_nlink` 归零，但只要还有进程持有
-     `struct file` 引用（`f_count > 0`），内核就会保留 `struct inode` 及其数据块，直到最后一个 fd 被 `close()`！
+>    `struct file` 引用（`f_count > 0`），内核就会保留 `struct inode` 及其数据块，直到最后一个 fd 被 `close()`！
 
 ---
 
@@ -165,7 +166,7 @@ if (fl_flags >= 0) {
 工业级做法（数据库、包管理器、配置中心通用协议）分为 **5 步**：
 
 ```
-[1] 在目标同目录下 openat(dirfd, ".config.tmp.XXXXXX", O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC)
+[1] 在目标同目录下 openat(dirfd, ".config.tmp.<pid>", O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC)
         │
         ▼
 [2] write_all() 写完完整新内容
@@ -219,6 +220,7 @@ if (fl_flags >= 0) {
         return false;
     }
 
+    // 教学示例使用 getpid() 生成临时文件名；多线程/并发写同一目录时应改用 mkstemp() 保证唯一性
     char tmp_name[128] = {};
     (void)snprintf(tmp_name, sizeof(tmp_name), ".%s.tmp.%ld", target_name,
                    (long)getpid());
@@ -318,10 +320,10 @@ if (fl_flags >= 0) {
 
 ## 6. Java/Web 开发者心智转换对照：文件 I/O 与持久化
 
-| 维度             | Java / Spring Boot 视角                                                    | Linux Native C23 底层视角                                                                          |
-|:-----------------|:---------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------|
-| **文件句柄**     | `FileInputStream` / `FileChannel` 对象，由 GC 或 `try-with-resources` 回收 | 非负整型 `fd` 索引进程 `fdtable` -> `struct file` -> `struct inode`；必须显式 `close()` 防 fd 泄漏 |
-| **短读写与中断** | `InputStream.read()` 同样可能短读，但高层 `readNBytes()` 已隐藏循环与重启  | 必须显式编写 `while` 循环累加已读写字节数，并针对 `errno == EINTR` 重试                            |
-| **强制刷盘**     | `FileChannel.force(true)`                                                  | `fsync(fd)` 刷数据与元数据，`fdatasync(fd)` 仅刷数据（高性能 WAL 日志常用）                        |
-| **原子替换配置** | `Files.move(tmp, target, ATOMIC_MOVE, REPLACE_EXISTING)`                   | 同目录 `openat(O_EXCL)` -> `write_all` -> `fsync` -> `renameat` -> `fsync(dirfd)`                  |
-| **FD 泄漏隔离**  | `ProcessBuilder` 内部由 JVM 自动标记子进程关闭非标准 fd                    | 必须在 `open`/`pipe2`/`fcntl` 阶段主动加 `O_CLOEXEC`，杜绝描述符泄漏到 `execve` 子进程             |
+| 维度             | Java / Spring Boot 视角                                                    | Linux Native C23 底层视角                                                                                                                                    |
+|:-----------------|:---------------------------------------------------------------------------|:-------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| **文件句柄**     | `FileInputStream` / `FileChannel` 对象，由 GC 或 `try-with-resources` 回收 | 非负整型 `fd` 索引进程 `fdtable` -> `struct file` -> `struct inode`；必须显式 `close()` 防 fd 泄漏                                                           |
+| **短读写与中断** | `InputStream.read()` 同样可能短读，但高层 `readNBytes()` 已隐藏循环与重启  | 必须显式编写 `while` 循环累加已读写字节数，并针对 `errno == EINTR` 重试                                                                                      |
+| **强制刷盘**     | `FileChannel.force(true)`                                                  | `fsync(fd)` 刷数据与全部元数据；`fdatasync(fd)` 刷数据及检索数据必需的元数据（如文件大小、块指针），跳过非关键元数据（如 `mtime`/`atime`），常用于高性能 WAL |
+| **原子替换配置** | `Files.move(tmp, target, ATOMIC_MOVE, REPLACE_EXISTING)`                   | 同目录 `openat(O_EXCL)` -> `write_all` -> `fsync` -> `renameat` -> `fsync(dirfd)`                                                                            |
+| **FD 泄漏隔离**  | `ProcessBuilder` 内部由 JVM 自动标记子进程关闭非标准 fd                    | 必须在 `open`/`pipe2`/`fcntl` 阶段主动加 `O_CLOEXEC`，杜绝描述符泄漏到 `execve` 子进程                                                                       |
